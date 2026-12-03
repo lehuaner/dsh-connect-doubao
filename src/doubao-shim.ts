@@ -635,6 +635,32 @@ export function titleFromGenerationRequest(messages: ReadonlyArray<{ role?: stri
   return undefined
 }
 
+/**
+ * Condense a raw user request into a short session title, locally.
+ *
+ * Doubao's own title is a terse noun phrase ("dsh实装分类插件及代码阅读"),
+ * not a copy of the sentence. When the title request arrives BEFORE the work
+ * request (measured: 14:27:31.418 vs .637) no conversation id exists yet, so
+ * no Doubao lookup can help. A local rewrite keeps the title useful without a
+ * second LLM call or a second Doubao conversation.
+ */
+export function condenseTitle(raw: string): string {
+  let text = raw.trim()
+  // Drop leading你的人称/指令铺垫: "你找到当前…", "帮我看看…", "请…"
+  text = text.replace(/^(?:你|请|帮我|麻烦你|帮忙)(?:找到|看看|查看|查一下|帮我)?\s*/u, '')
+  text = text.replace(/^当前/u, '')
+  // "并阅读相关代码" → "及代码阅读"; turn instruction verbs into noun phrases.
+  text = text.replace(/并阅读相关代码/gu, '及代码阅读')
+  text = text.replace(/并阅读/gu, '及阅读')
+  text = text.replace(/阅读一下/gu, '阅读')
+  text = text.replace(/看一下/gu, '')
+  text = text.replace(/相关/gu, '')
+  // Strip trailing punctuation and collapse whitespace.
+  text = text.replace(/[。！？，,.;:：\s]+$/u, '').replace(/\s+/g, ' ').trim()
+  if (text === '') return raw.trim().slice(0, 40)
+  return text.length > 40 ? `${text.slice(0, 40)}…` : text
+}
+
 export function isTitleGeneration(messages: ReadonlyArray<{ role?: string; content?: unknown }> | undefined): boolean {
   if (!Array.isArray(messages)) return false
   for (const message of messages) {
@@ -1866,21 +1892,45 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        * answer from the embedded user message.
        */
       if (isTitleGeneration(parsed.messages)) {
-        // The title request's own transcript is the meta-question
-        // ("Generate the session title from this JSON array…"), so its
-        // sessionKey does NOT match the work session's. Recover the real key
-        // from the first human message embedded in the request instead.
         const embeddedUser = titleFromGenerationRequest(parsed.messages)
-        const workKey = embeddedUser === undefined
-          ? sessionKeyOf(parsed.messages)
-          : sessionKeyOf([{ role: 'user', content: embeddedUser }])
-        const titleConvId = workKey === undefined ? undefined : sessions.get(workKey)?.conversationId
+        // `remember()` stores the thread under `sid:<dshSessionId>` when the
+        // host sends a session id (the normal case), NOT under the transcript
+        // hash. Use the SAME continuityKey here, or the lookup always misses —
+        // which is exactly why the title never came from Doubao.
+        const titleContinuityKey = dshSessionId !== undefined
+          ? `sid:${dshSessionId}`
+          : (embeddedUser === undefined
+            ? sessionKeyOf(parsed.messages)
+            : sessionKeyOf([{ role: 'user', content: embeddedUser }]))
+        // The title request arrives BEFORE the work request in practice
+        // (measured 14:27:31.418 vs .637): wait briefly for the work request
+        // to establish the conversation. Doubao's SSE_ACK lands within ~2s.
+        const TITLE_CONV_WAIT_MS = 4_000
+        const TITLE_CONV_POLL_MS = 150
+        const deadline = Date.now() + TITLE_CONV_WAIT_MS
+        let titleConvId = sessions.get(titleContinuityKey)?.conversationId
+        while ((titleConvId === undefined || titleConvId === '') && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, TITLE_CONV_POLL_MS))
+          titleConvId = sessions.get(titleContinuityKey)?.conversationId
+        }
+        trace('shim', 'session title waited for conversation', { waited: titleConvId !== undefined, key: titleContinuityKey?.slice(0, 8) })
         let titleText: string | undefined
         if (titleConvId !== undefined && titleConvId !== '') {
-          // The conversation name Doubao assigned is its OWN concise title —
-          // exactly what the user sees in the Doubao session list, and what DSH
-          // should show too. Read it through the lightweight info endpoint.
-          titleText = await fetchConversationName(credentials, titleConvId)
+          // Doubao assigns the real name asynchronously: a fresh conversation
+          // starts as "新对话" and is replaced by a concise title seconds later.
+          // Poll until it is meaningful (bounded), then use that exact name.
+          const nameDeadline = Date.now() + 6_000
+          let name = await fetchConversationName(credentials, titleConvId)
+          while (
+            (name === undefined || name === '' || /^新对话$|^new chat$/i.test(name))
+            && Date.now() < nameDeadline
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, TITLE_CONV_POLL_MS))
+            name = await fetchConversationName(credentials, titleConvId)
+          }
+          titleText = name === undefined || name === '' || /^新对话$|^new chat$/i.test(name)
+            ? undefined
+            : name
         }
         if (titleText === undefined || titleText === '') {
           titleText = embeddedUser
