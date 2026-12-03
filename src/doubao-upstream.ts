@@ -4101,6 +4101,16 @@ export async function runTaskTurn(
     }
     if (msg === undefined) {
       /**
+       * 流已经报了 rate limited，就不要再空转 poll 了。
+       *
+       * MEASURED 2026-12-03 22:42：pump 先以 `STREAM_ERROR: rate limited`
+       * 结束（streamState.error 被设置），但 poll 循环不知道，继续空转
+       * 40+ 次（每次 3s，约 2 分钟），最后前端超时。用户看到的就是
+       * "后台任务完成了但消息没发过去 / 任务卡住"。这里一旦发现流错误
+       * 就跳出循环，交给末尾的 throwDoubaoStreamFailure 立即抛明确错误。
+       */
+      if (streamState.error !== '') break
+      /**
        * ADAPTIVE BACKOFF — the fixed 430ms poll was the single biggest latency
        * cost of a task turn.
        *
