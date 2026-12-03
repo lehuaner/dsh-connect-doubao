@@ -2186,8 +2186,13 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        *     兜底会让不同 session 因相似 prompt 串到一起
        *   - 其它（tool 结果续接）：按原逻辑读，保证一轮任务内 tool 循环不断
        */
-      const known = isCompactionCall || branch !== undefined || isFreshUserTurn
+      const known = isCompactionCall || branch !== undefined
         ? undefined
+        // 有 session_id：只查 `sid:` key，绝不用 prompt 推导的 sessionKey 兜底 ——
+        // 不同会话的相似 prompt 会算出同一个 key，兜底会把新任务续接到旧会话，
+        // 表现为跨任务串上下文（旧标记/旧步骤/提前 stop）。实测见长任务日志。
+        // 无 session_id：保留原有行为（含 prompt-key 兜底），兼容不给 session_id
+        // 的调用方（如 adapter 内建的多轮 usage 统计）。
         : (dshSessionId !== undefined
           ? sessions.get(continuityKey)
           : sessions.get(sessionKey))
