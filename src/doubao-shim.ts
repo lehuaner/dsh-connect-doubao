@@ -968,11 +968,22 @@ export function createRequestLifecycle(
 
 export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   /**
-   * How long a suspended task may sit with no follow-up request before it is
-   * treated as CANCELLED. DSH re-enters within milliseconds of a tool result,
-   * so a gap this long means the user stopped the turn.
+   * How long a SUSPENDED task may sit with no follow-up request before it is
+   * treated as CANCELLED and the server reply is interrupted.
+   *
+   * MEASURED 2026-12-03：旧值 12s 是纯粹的误伤源。它从 task park（工具交给
+   * DSH 执行）那一刻开始计时，把**工具执行时间**也算进了"用户停止"的判据。
+   * 而 DSH 自带 180s 工具转后台机制：工具执行期间最长 180s 就会发一条
+   * 「本工具已转后台」的消息给模型（即一次新请求到达 shim），于是
+   * clearOrphanBreak 会取消 timer。
+   *
+   * 所以这个超时必须 > 180s：
+   *   - 工具 <180s 完成  → 结果请求回来，timer 取消
+   *   - 工具 >180s       → 转后台通知请求回来，timer 取消
+   *   - 用户真的停止     → 180s 过去仍无任何请求 → 这里才 break 服务端
+   * 240s 留 60s 余量，覆盖 DSH 转后台的消息传递延迟。
    */
-  const ORPHAN_BREAK_MS = 12_000
+  const ORPHAN_BREAK_MS = 240_000
   const orphanTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
   /**
