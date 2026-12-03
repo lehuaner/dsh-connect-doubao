@@ -96,6 +96,7 @@ export const DOUBAO_CARD_CSS = `
   border: 1px solid #20242b; border-radius: 8px; background: #13161b;
   transition: background .15s ease, border-color .15s ease; }
 .dbq-model:hover { background: #161a20; border-color: #2b323c; }
+.dbq-model-check { display: flex; align-items: flex-start; flex: none; cursor: pointer; }
 .dbq-model input[type=checkbox] { margin: 2px 0 0; flex: none; accent-color: #4a9eff; }
 .dbq-model-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .dbq-model-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -113,9 +114,31 @@ export const DOUBAO_CARD_CSS = `
 .dbq-level { font-size: 11px; color: #8fa6bd; border: 1px solid #2f3641; border-radius: 6px;
   padding: 0 5px; }
 .dbq-level-unverified { color: #7b8a99; border-style: dotted; }
-.dbq-model-desc { color: #9aa0a6; font-size: 11px; }
+/* The per-model context-window input. Sits beside the model name and   levels on its own line inside the row. */.dbq-context { display: inline-flex; align-items: center; gap: 6px; margin-top: 2px; }.dbq-context input[type=number] { width: 86px; padding: 1px 6px; font-size: 11px;  color: #d7dde5; background: #14181e; border: 1px solid #2f3641; border-radius: 6px;  font-variant-numeric: tabular-nums; accent-color: #4a9eff; }.dbq-context input[type=number]:disabled { opacity: 0.5; cursor: not-allowed; }.dbq-context-label { font-size: 11px; color: #8fa6bd; white-space: nowrap; }.dbq-model-desc { color: #9aa0a6; font-size: 11px; }
 .dbq-saved { color: #7fd18a; font-size: 12px; }
 .dbq-error { color: #ff9d99; font-size: 12px; }
+
+/* ---- account management ---- */
+.dbq-accounts { display: flex; flex-direction: column; gap: 6px; }
+.dbq-account { display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  border: 1px solid #20242b; border-radius: 8px; background: #13161b; }
+.dbq-account.dbq-account-active { border-color: #3b82f6; background: #16202e; }
+.dbq-account-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.dbq-account-name { display: flex; align-items: center; gap: 6px; font-size: 12.5px;
+  color: #e8eaed; min-width: 0; }
+.dbq-account-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dbq-account-active-tag { flex: none; font-size: 10px; color: #9fc5ff;
+  background: #1d3352; border-radius: 999px; padding: 0 6px; }
+.dbq-account-saved { color: #8b929b; font-size: 11px; }
+.dbq-account-confirm { color: #ffcf7a; font-size: 11px; line-height: 1.4; }
+.dbq-account-input { width: 150px; max-width: 100%; padding: 2px 7px; font-size: 12px;
+  color: #e8eaed; background: #14181e; border: 1px solid #3b82f6; border-radius: 6px;
+  outline: none; }
+.dbq-account-input:focus { border-color: #60a5fa; box-shadow: 0 0 0 2px rgba(74, 158, 255, .2); }
+.dbq-account-actions { display: flex; gap: 4px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
+.dbq-account-actions .dbq-btn { padding: 3px 8px; font-size: 11px; }
+.dbq-account-actions .dbq-btn-danger { color: #ff9d99; border-color: #5a2a2a; }
+.dbq-account-actions .dbq-btn-danger:hover:not(:disabled) { background: #3a1d1d; border-color: #7a3a3a; }
 
 @media (prefers-reduced-motion: reduce) {
   .dbq-fill, .dbq-btn, .dbq-row, .dbq-model, .dbq-rate-trigger { transition: none; }
@@ -345,5 +368,17 @@ export const DOUBAO_CARD_CSS = `
   color: var(--dsw-alias-label-tertiary, #9aa0a6);
   border-top: 0.5px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.2));
   padding-top: 6px;
+}
+.dbq-account-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 0.5px solid var(--dsw-alias-border-l4, rgba(128, 128, 128, 0.2));
+  padding-top: 8px;
+}
+.dbq-account-picker .dbq-rate-popover-row .dbq-btn {
+  padding: 2px 9px;
+  font-size: 11px;
+  flex: none;
 }
 `

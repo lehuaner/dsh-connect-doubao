@@ -1,5 +1,5 @@
 /**
- * Doubao credentials — the sealed browser session, and the DPAPI helper under it.
+ * Doubao credentials — the sealed browser sessions, and the DPAPI helper under them.
  *
  * WHY THERE IS ONLY ONE SOURCE
  *
@@ -17,22 +17,36 @@
  *   therefore no local explanation for the user.
  *
  * The browser sign-in in `./doubao-auth-browser.ts` has neither of those
- * failure modes: it captures the cookies over CDP from a throwaway Chromium
+ * failure modes: it captures the cookies over CDP from a dedicated Chromium
  * profile, so there is no lock to lose, and what this module seals is exactly
- * what was just captured, so there is no stale copy to prefer. One source also
- * means one account: no fallback can silently serve whoever else happened to be
- * signed in somewhere on this machine.
+ * what was just captured, so there is no stale copy to prefer.
  *
- * SECURITY: cookie values live in this process's memory and in one file sealed
- * with Windows DPAPI (current-user scope), which no other Windows account and no
- * other machine can open. Nothing here is logged, and nothing leaves except the
- * outbound request's `Cookie:` header.
+ * MULTIPLE ACCOUNTS
+ *
+ * Every sign-in is sealed as its own entry in ONE DPAPI-sealed account store.
+ * The store also holds a plaintext list of account metadata (opaque id, user
+ * label, timestamps) so the card can list accounts WITHOUT decrypting any
+ * cookie. The ACTIVE account id lives in the same plaintext sidecar; every
+ * `loadDoubaoCredentials()` call serves only that account, so adding a second
+ * account can never silently switch which cookies go upstream.
+ *
+ * A pre-multi-account install has a single `doubao-credentials-browser.dpapi`
+ * file with the old `{savedAt, source, header, pairs}` shape. On first use it is
+ * migrated into the new store as a labelled account and the old file removed,
+ * so an upgrade keeps the user signed in and a downgrade is not silently
+ * supported (the store is authoritative).
+ *
+ * SECURITY: cookie values live in this process's memory and inside the DPAPI
+ * seal (current-user scope), which no other Windows account and no other machine
+ * can open. Nothing here is logged, and nothing leaves except the outbound
+ * request's `Cookie:` header.
  *
  * @module dsh-connect-doubao/auth
  */
-import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync, mkdtempSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, rmSync, mkdtempSync, renameSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, dirname } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 
 export interface DoubaoCredentials {
@@ -44,6 +58,11 @@ export interface DoubaoCredentials {
   ok: boolean
   /** Human-readable reason when `ok` is false. Never contains a secret. */
   reason?: string
+  /**
+   * The account id these cookies came from, when loaded for a specific account.
+   * Lets break/revoke paths re-load the SAME account without a session id.
+   */
+  accountId?: string
 }
 
 /**
@@ -318,75 +337,416 @@ function dpapiCall(mode: 'protect' | 'unprotect', blob: Buffer): Buffer {
 }
 
 /* ------------------------------------------------------------------ *
- * The sealed browser session
+ * The sealed browser sessions (multi-account store)
  * ------------------------------------------------------------------ */
 
 /**
- * Where the one usable session lives.
+ * Where the account store lives.
  *
- * The file name keeps the `-browser` suffix it was introduced with so an
- * existing sealed session survives the upgrade that removed the client path.
+ * `doubao-accounts.json` is intentionally PLAINTEXT: it holds only opaque ids,
+ * user-chosen labels and timestamps — never a cookie. Keeping it unsealed lets
+ * the card list accounts without a DPAPI unprotect (a PowerShell child process)
+ * and without ever touching a secret.
  *
- * There is no TTL here, on purpose: the session lives ~30 days server-side and
- * the FIRST rejected request is the accurate expiry signal. A clock on top of
- * that could only invent failures for a session that still works.
+ * `doubao-accounts.dpapi` holds `{ id: {header, pairs} }` for every account,
+ * sealed with DPAPI in one blob. Adding/removing an account rewrites the blob.
+ *
+ * `doubao-credentials-browser.dpapi` is the pre-multi-account single session.
+ * It is migrated on first read and removed; see {@link migrateLegacyStore}.
  */
-const BROWSER_CACHE_FILENAME = 'doubao-credentials-browser.dpapi'
+const ACCOUNTS_META_FILENAME = 'doubao-accounts.json'
+const ACCOUNTS_SEALED_FILENAME = 'doubao-accounts.dpapi'
+const LEGACY_BROWSER_FILENAME = 'doubao-credentials-browser.dpapi'
+/**
+ * Non-secret session→account bindings. Keys are DSH session ids, values record
+ * which account that conversation uses and whether the first turn has locked it.
+ * Plaintext on purpose: no cookie, just ids and a boolean.
+ */
+const SESSION_ACCOUNTS_FILENAME = 'doubao-session-accounts.json'
 
-function browserCachePath(): string {
-  return join(homedir(), '.dsh', BROWSER_CACHE_FILENAME)
+/** Non-secret metadata the card needs to render the account list. */
+export interface DoubaoAccountMeta {
+  id: string
+  label: string
+  savedAt: number
 }
 
-/** Seal browser-harvested cookies to disk. Throws on a DPAPI failure. */
-export function saveBrowserCredentials(pairs: Map<string, string>): void {
+interface AccountsMeta {
+  version: 1
+  accounts: DoubaoAccountMeta[]
+  activeId: string | null
+}
+
+interface SealedSession {
+  header: string
+  pairs: [string, string][]
+}
+
+type SealedStore = Record<string, SealedSession>
+
+function dshDir(): string {
+  return join(homedir(), '.dsh')
+}
+
+function accountsMetaPath(): string {
+  return join(dshDir(), ACCOUNTS_META_FILENAME)
+}
+
+function accountsSealedPath(): string {
+  return join(dshDir(), ACCOUNTS_SEALED_FILENAME)
+}
+
+function sessionAccountsPath(): string {
+  return join(dshDir(), SESSION_ACCOUNTS_FILENAME)
+}
+
+function legacyBrowserCachePath(): string {
+  return join(dshDir(), LEGACY_BROWSER_FILENAME)
+}
+
+/**
+ * Whether a pre-multi-account session file is still on disk.
+ *
+ * A successful migration deletes it, so any leftover means the legacy blob
+ * could not be decrypted. When there are no accounts yet, that is an
+ * "unreadable saved session" — NOT a first-run "not signed in" — and the card
+ * must say so rather than sending the user through a pointless re-login that
+ * would only hide the corrupt file.
+ */
+function legacyStorePresent(): boolean {
+  try {
+    return existsSync(legacyBrowserCachePath())
+  } catch {
+    return false
+  }
+}
+
+/** Stable id for a newly added account. */
+export function newAccountId(): string {
+  return `a-${randomUUID()}`
+}
+
+/** Atomic write: temp file + rename, so a crash never leaves a half-written file. */
+function atomicWrite(path: string, data: string | Buffer, mode?: number): void {
+  mkdirSync(dirname(path), { recursive: true })
+  const temp = `${path}.${process.pid.toString()}.tmp`
+  try {
+    writeFileSync(temp, data, mode === undefined ? {} : { mode })
+    renameSync(temp, path)
+  } catch (error: unknown) {
+    try { unlinkSync(temp) } catch { /* already gone */ }
+    throw error
+  }
+}
+
+function defaultMeta(): AccountsMeta {
+  return { version: 1, accounts: [], activeId: null }
+}
+
+/** Read the plaintext metadata, tolerating a missing or corrupt file. */
+function readMeta(): AccountsMeta {
+  try {
+    const parsed = JSON.parse(readFileSync(accountsMetaPath(), 'utf8')) as Partial<AccountsMeta>
+    if (parsed.version !== 1 || !Array.isArray(parsed.accounts)) return defaultMeta()
+    const accounts: DoubaoAccountMeta[] = []
+    const seen = new Set<string>()
+    for (const entry of parsed.accounts as Partial<DoubaoAccountMeta>[]) {
+      if (typeof entry?.id !== 'string' || entry.id === '' || seen.has(entry.id)) continue
+      seen.add(entry.id)
+      accounts.push({
+        id: entry.id,
+        label: typeof entry.label === 'string' && entry.label !== '' ? entry.label : '豆包账号',
+        savedAt: typeof entry.savedAt === 'number' && Number.isFinite(entry.savedAt) ? entry.savedAt : 0,
+      })
+    }
+    const activeId = typeof parsed.activeId === 'string' && seen.has(parsed.activeId) ? parsed.activeId : null
+    return { version: 1, accounts, activeId }
+  } catch {
+    return defaultMeta()
+  }
+}
+
+function writeMeta(meta: AccountsMeta): void {
+  atomicWrite(accountsMetaPath(), `${JSON.stringify(meta, null, 2)}\n`)
+}
+
+/** Read the sealed multi-account blob. Missing/corrupt → empty store. */
+function readSealedStore(): SealedStore {
+  try {
+    const sealed = readFileSync(accountsSealedPath())
+    const parsed = JSON.parse(dpapiCall('unprotect', sealed).toString('utf8')) as SealedStore
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function writeSealedStore(store: SealedStore): void {
+  const sealed = dpapiCall('protect', Buffer.from(JSON.stringify(store), 'utf8'))
+  atomicWrite(accountsSealedPath(), sealed, 0o600)
+}
+
+/**
+ * Convert the one old single-session file into the first account, once.
+ *
+ * Called on every read path. The old file is kept until the migration's writes
+ * succeed, then removed; a failure leaves it intact so a later start retries.
+ */
+function migrateLegacyStore(): void {
+  let legacy: Buffer
+  try {
+    legacy = readFileSync(legacyBrowserCachePath())
+  } catch {
+    return // nothing to migrate
+  }
+  let parsed: { savedAt?: unknown; header?: unknown; pairs?: unknown }
+  try {
+    parsed = JSON.parse(dpapiCall('unprotect', legacy).toString('utf8')) as typeof parsed
+  } catch {
+    return // a corrupt legacy blob cannot be rescued here
+  }
+  if (typeof parsed.header !== 'string' || !Array.isArray(parsed.pairs)) return
+  const pairs: [string, string][] = []
+  for (const entry of parsed.pairs) {
+    if (Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && typeof entry[1] === 'string') {
+      pairs.push([entry[0] as string, entry[1] as string])
+    }
+  }
+  if (pairs.length === 0) return
+  const meta = readMeta()
+  if (meta.accounts.length > 0) {
+    // A new store already exists: the legacy file is a stale leftover.
+    try { unlinkSync(legacyBrowserCachePath()) } catch { /* already gone */ }
+    return
+  }
+  const id = newAccountId()
+  meta.accounts.push({ id, label: '豆包账号 1', savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now() })
+  meta.activeId = id
+  const store = readSealedStore()
+  store[id] = { header: parsed.header, pairs }
+  writeSealedStore(store)
+  writeMeta(meta)
+  try { unlinkSync(legacyBrowserCachePath()) } catch { /* already gone */ }
+}
+
+/** The account metadata list, oldest first. Empty when nothing is signed in. */
+export function listAccounts(): DoubaoAccountMeta[] {
+  migrateLegacyStore()
+  return readMeta().accounts.map(entry => ({ ...entry }))
+}
+
+/** The active account's id, or null when none is selected. */
+export function activeAccountId(): string | null {
+  migrateLegacyStore()
+  return readMeta().activeId
+}
+
+/* ------------------------------------------------------------------ *
+ * Session → account bindings
+ *
+ * A DSH conversation is bound to ONE Doubao account for its whole life: the
+ * upstream thread lives under that account, so switching accounts mid-thread
+ * would append to a conversation the new account does not own. The binding is
+ * chosen when the conversation is FIRST created and locked after its first turn.
+ * ------------------------------------------------------------------ */
+
+export interface SessionAccountBinding {
+  accountId: string
+  /** True once the first turn has been sent; the account can no longer change. */
+  locked: boolean
+}
+
+type SessionAccountMap = Record<string, SessionAccountBinding>
+
+function readSessionAccounts(): SessionAccountMap {
+  try {
+    const parsed = JSON.parse(readFileSync(sessionAccountsPath(), 'utf8')) as Record<string, unknown>
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: SessionAccountMap = {}
+    for (const [sid, value] of Object.entries(parsed)) {
+      if (value === null || typeof value !== 'object') continue
+      const entry = value as { accountId?: unknown; locked?: unknown }
+      if (typeof entry.accountId !== 'string' || entry.accountId === '') continue
+      out[sid] = { accountId: entry.accountId, locked: entry.locked === true }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function writeSessionAccounts(map: SessionAccountMap): void {
+  atomicWrite(sessionAccountsPath(), `${JSON.stringify(map, null, 2)}\n`)
+}
+
+/** The account bound to a DSH session, or undefined when it inherits the active account. */
+export function sessionAccount(sessionId: string | undefined): SessionAccountBinding | undefined {
+  if (sessionId === undefined || sessionId === '') return undefined
+  const map = readSessionAccounts()
+  const binding = map[sessionId]
+  return binding === undefined ? undefined : { ...binding }
+}
+
+/** Resolve which account id serves a session: its binding, or the active account. */
+export function accountIdForSession(sessionId: string | undefined): string | null {
+  migrateLegacyStore()
+  const binding = sessionAccount(sessionId)
+  if (binding !== undefined && listAccounts().some(a => a.id === binding.accountId)) return binding.accountId
+  return activeAccountId()
+}
+
+/**
+ * Bind a DSH session to an account. Returns false — leaving the existing choice
+ * intact — when the first turn has already been sent (`locked`), so the account
+ * can only be chosen at conversation creation. A binding can be set again while
+ * unlocked (the user changes their mind before sending anything).
+ */
+export function setSessionAccount(sessionId: string, accountId: string): boolean {
+  migrateLegacyStore()
+  if (sessionId === '' || !listAccounts().some(a => a.id === accountId)) return false
+  const map = readSessionAccounts()
+  const existing = map[sessionId]
+  if (existing?.locked === true) return false
+  map[sessionId] = { accountId, locked: false }
+  writeSessionAccounts(map)
+  return true
+}
+
+/** Lock a session's account after its first turn. Idempotent. */
+export function lockSessionAccount(sessionId: string): void {
+  const map = readSessionAccounts()
+  const binding = map[sessionId]
+  if (binding === undefined) return
+  if (binding.locked) return
+  map[sessionId] = { ...binding, locked: true }
+  writeSessionAccounts(map)
+}
+
+/** Drop bindings for a removed account, so nothing points at a deleted id. */
+function forgetAccountBindings(accountId: string): void {
+  const map = readSessionAccounts()
+  let changed = false
+  for (const [sid, binding] of Object.entries(map)) {
+    if (binding.accountId === accountId) {
+      delete map[sid]
+      changed = true
+    }
+  }
+  if (changed) writeSessionAccounts(map)
+}
+
+/**
+ * Choose which sealed account serves every upstream request.
+ *
+ * Returns false when the id is not in the store, so a stale account id cannot
+ * make every request fall back to "not signed in" without an explanation.
+ */
+export function setActiveAccount(id: string): boolean {
+  migrateLegacyStore()
+  const meta = readMeta()
+  if (!meta.accounts.some(account => account.id === id)) return false
+  meta.activeId = id
+  writeMeta(meta)
+  invalidateCredentialCache()
+  return true
+}
+
+/** Rename an account's display label. No-op for an unknown id. */
+export function renameAccount(id: string, label: string): boolean {
+  const trimmed = label.trim().slice(0, 80)
+  if (trimmed === '') return false
+  const meta = readMeta()
+  const account = meta.accounts.find(entry => entry.id === id)
+  if (account === undefined) return false
+  account.label = trimmed
+  writeMeta(meta)
+  return true
+}
+
+/**
+ * Remove an account. The active account can be removed — the next account in
+ * the list becomes active automatically, so there is always a valid selection
+ * while any account remains. Deleting the last account clears the store.
+ */
+export function removeAccount(id: string): boolean {
+  migrateLegacyStore()
+  const meta = readMeta()
+  const before = meta.accounts.length
+  meta.accounts = meta.accounts.filter(entry => entry.id !== id)
+  if (meta.accounts.length === before) return false
+  if (meta.activeId === id) meta.activeId = meta.accounts[0]?.id ?? null
+  const store = readSealedStore()
+  delete store[id]
+  writeSealedStore(store)
+  writeMeta(meta)
+  forgetAccountBindings(id)
+  invalidateCredentialCache()
+  return true
+}
+
+/**
+ * Seal a set of cookies as a NEW account and make it active.
+ *
+ * The label default is `豆包账号 N`, where N keeps incrementing so removing an
+ * account never produces a duplicate label. Returns the new account's metadata.
+ */
+export function addBrowserAccount(pairs: Map<string, string>, label?: string): DoubaoAccountMeta {
+  migrateLegacyStore()
+  const id = newAccountId()
   const header = [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
-  const payload = JSON.stringify({
-    savedAt: Date.now(),
-    source: 'browser',
-    header,
-    pairs: [...pairs.entries()],
-  })
-  const sealed = dpapiCall('protect', Buffer.from(payload, 'utf8'))
-  mkdirSync(dirname(browserCachePath()), { recursive: true })
-  writeFileSync(browserCachePath(), sealed, { mode: 0o600 })
+  const session: SealedSession = { header, pairs: [...pairs.entries()] }
+  const store = readSealedStore()
+  store[id] = session
+  writeSealedStore(store)
+  const meta = readMeta()
+  const nextLabel = label?.trim() || `豆包账号 ${meta.accounts.length + 1}`
+  const account: DoubaoAccountMeta = { id, label: nextLabel, savedAt: Date.now() }
+  meta.accounts.push(account)
+  meta.activeId = id
+  writeMeta(meta)
+  invalidateCredentialCache()
+  return account
 }
 
-/** Read the sealed browser session along with a failure diagnosis when unusable. */
-function readBrowserCredentials():
+/**
+ * Replace the ACTIVE account's cookies in place (a re-login of the same account).
+ *
+ * Keeps the account id, label and its position in the list; existing selections
+ * in other accounts are untouched. With no account yet, this creates the first
+ * one via {@link addBrowserAccount}.
+ */
+export function saveBrowserCredentials(pairs: Map<string, string>): void {
+  migrateLegacyStore()
+  const meta = readMeta()
+  if (meta.activeId === null) {
+    addBrowserAccount(pairs)
+    return
+  }
+  const id = meta.activeId
+  const header = [...pairs.entries()].map(([name, value]) => `${name}=${value}`).join('; ')
+  const store = readSealedStore()
+  store[id] = { header, pairs: [...pairs.entries()] }
+  writeSealedStore(store)
+  const account = meta.accounts.find(entry => entry.id === id)
+  if (account !== undefined) account.savedAt = Date.now()
+  writeMeta(meta)
+  invalidateCredentialCache()
+}
+
+type CredRead =
   | { ok: true; credentials: DoubaoCredentials }
-  | { ok: false; kind: 'missing' | 'dpapi' | 'incomplete'; reason: string } {
-  let sealed: Buffer
-  try {
-    sealed = readFileSync(browserCachePath())
-  } catch (error: unknown) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code
-    if (code === 'ENOENT') {
-      return {
-        ok: false,
-        kind: 'missing',
-        reason: '还没有浏览器登录态。请在豆包卡片里点「重新登录」扫码一次。',
-      }
-    }
-    return {
-      ok: false,
-      kind: 'dpapi',
-      reason: `本机保存的会话无法读取（${(error as Error)?.message ?? String(error)}），请重新登录一次。`,
-    }
-  }
+  | { ok: false; kind: 'missing' | 'dpapi' | 'incomplete'; reason: string }
 
-  let parsed: { header?: unknown; pairs?: unknown }
-  try {
-    const json = dpapiCall('unprotect', sealed).toString('utf8')
-    parsed = JSON.parse(json) as { header?: unknown; pairs?: unknown }
-  } catch (error: unknown) {
-    return {
-      ok: false,
-      kind: 'dpapi',
-      reason: `本机保存的会话无法解密（${(error as Error)?.message ?? String(error)}），请重新登录一次。`,
-    }
-  }
-
-  if (typeof parsed.header !== 'string' || !Array.isArray(parsed.pairs)) {
+/**
+ * Read one account's sealed session by id (no migration / active-account logic).
+ *
+ * Shared by the active-account path and the per-session path so both apply the
+ * same core-cookie validation: a half session is never served upstream.
+ */
+function readCredentialsById(id: string): CredRead {
+  const store = readSealedStore()
+  const session = store[id]
+  if (session === undefined || typeof session.header !== 'string' || !Array.isArray(session.pairs)) {
     return {
       ok: false,
       kind: 'dpapi',
@@ -394,13 +754,13 @@ function readBrowserCredentials():
     }
   }
   const pairs = new Map<string, string>()
-  for (const entry of parsed.pairs) {
+  for (const entry of session.pairs) {
     if (!Array.isArray(entry) || entry.length !== 2) continue
     const [name, value] = entry as [unknown, unknown]
     if (typeof name === 'string' && typeof value === 'string' && name !== '') pairs.set(name, value)
   }
   const missingCore = CORE_AUTH_COOKIE_NAMES.filter((name) => !pairs.get(name))
-  // A file that decrypts but lacks a core auth cookie is a HALF session: the
+  // A session that decrypts but lacks a core auth cookie is a HALF session: the
   // scan was abandoned mid-flow or the server rotated part of the jar. Serving
   // it would fail upstream with a message about the account, not about the
   // login, so treat it as absent and let the card ask for a fresh scan.
@@ -411,23 +771,49 @@ function readBrowserCredentials():
       reason: `登录态不完整（缺少 ${missingCore.join(', ')}），请在豆包卡片里点「重新登录」重新扫码。`,
     }
   }
-  return { ok: true, credentials: { ok: true, header: parsed.header, pairs } }
+  return { ok: true, credentials: { ok: true, header: session.header, pairs, accountId: id } }
 }
 
-/** Read the sealed browser session, or `undefined` when absent/unusable. */
+/** Read the ACTIVE sealed session along with a failure diagnosis when unusable. */
+function readBrowserCredentials(): CredRead {
+  migrateLegacyStore()
+  const meta = readMeta()
+  if (meta.activeId === null || !meta.accounts.some(account => account.id === meta.activeId)) {
+    // A legacy session file that could not be migrated is a saved-but-unreadable
+    // session, not a first-run sign-out. Keep the honest DPAPI failure text.
+    if (legacyStorePresent()) {
+      return {
+        ok: false,
+        kind: 'dpapi',
+        reason: '本机保存的会话无法解密（旧版登录态无法读取），请重新登录一次。',
+      }
+    }
+    return {
+      ok: false,
+      kind: 'missing',
+      reason: '还没有浏览器登录态。请在豆包卡片里点「添加账号」扫码一次。',
+    }
+  }
+  return readCredentialsById(meta.activeId)
+}
+
+/** Read the active sealed session, or `undefined` when absent/unusable. */
 export function loadBrowserCredentials(): DoubaoCredentials | undefined {
   const result = readBrowserCredentials()
   return result.ok ? result.credentials : undefined
 }
 
-/** True when a sealed browser session exists on disk. */
+/** True when an active sealed session exists on disk. */
 export function hasBrowserCredentials(): boolean {
   return loadBrowserCredentials() !== undefined
 }
 
-/** Drop the sealed session (a re-login always overwrites it). */
+/** Clear ALL accounts (the old "drop the sealed session" behavior, widened). */
 export function clearBrowserCredentials(): void {
-  try { unlinkSync(browserCachePath()) } catch { /* already gone */ }
+  try { unlinkSync(accountsMetaPath()) } catch { /* already gone */ }
+  try { unlinkSync(accountsSealedPath()) } catch { /* already gone */ }
+  try { unlinkSync(sessionAccountsPath()) } catch { /* already gone */ }
+  try { unlinkSync(legacyBrowserCachePath()) } catch { /* already gone */ }
 }
 
 /* ------------------------------------------------------------------ *
@@ -462,7 +848,37 @@ export {
  * ------------------------------------------------------------------ */
 
 const DPAPI_FAILURE_CACHE_TTL_MS = 15_000
-let cached: { at: number; credentials: DoubaoCredentials; ttlMs: number } | undefined
+/**
+ * Credential cache is per account id: a session bound to account B must never
+ * be served account A's cached cookies, and changing the active account or a
+ * binding cannot silently reuse another account's entry.
+ */
+const credentialCache = new Map<string, { at: number; credentials: DoubaoCredentials; ttlMs: number }>()
+/** Cache key for the active-account path when no account id is available. */
+const ACTIVE_CACHE_KEY = '@active'
+
+function cacheGet(key: string, force: boolean): DoubaoCredentials | undefined {
+  if (force) return undefined
+  const entry = credentialCache.get(key)
+  if (entry === undefined) return undefined
+  return Date.now() - entry.at < entry.ttlMs ? entry.credentials : undefined
+}
+
+function cachePut(key: string, read: CredRead, credentials: DoubaoCredentials): void {
+  if (read.ok) {
+    credentialCache.set(key, { at: Date.now(), credentials, ttlMs: CREDENTIAL_TTL_MS })
+  } else if (read.kind === 'dpapi') {
+    credentialCache.set(key, { at: Date.now(), credentials, ttlMs: DPAPI_FAILURE_CACHE_TTL_MS })
+  } else {
+    credentialCache.delete(key)
+  }
+}
+
+function credentialsFromRead(read: CredRead): DoubaoCredentials {
+  return read.ok
+    ? read.credentials
+    : { ok: false, reason: read.reason, header: '', pairs: new Map() }
+}
 
 /**
  * The session this plugin runs on: the sealed browser sign-in, or a failure that
@@ -476,46 +892,66 @@ let cached: { at: number; credentials: DoubaoCredentials; ttlMs: number } | unde
  * CLI sign-in is picked up immediately without a restart.
  */
 export function loadDoubaoCredentials(options: { force?: boolean } = {}): DoubaoCredentials {
-  const now = Date.now()
-  if (!options.force && cached !== undefined && now - cached.at < cached.ttlMs) {
-    return cached.credentials
-  }
-
+  const cached = cacheGet(ACTIVE_CACHE_KEY, options.force === true)
+  if (cached !== undefined) return cached
   const read = readBrowserCredentials()
-  const credentials: DoubaoCredentials = read.ok
-    ? read.credentials
-    : {
-        ok: false,
-        reason: read.reason,
-        header: '',
-        pairs: new Map(),
-      }
-
-  if (read.ok) {
-    cached = { at: now, credentials, ttlMs: CREDENTIAL_TTL_MS }
-  } else if (read.kind === 'dpapi') {
-    cached = { at: now, credentials, ttlMs: DPAPI_FAILURE_CACHE_TTL_MS }
-  } else {
-    cached = undefined
-  }
+  const credentials = credentialsFromRead(read)
+  cachePut(ACTIVE_CACHE_KEY, read, credentials)
   return credentials
 }
 
-/** Drop the in-memory cache. Used by tests and by explicit user refresh. */
-export function invalidateCredentialCache(): void {
-  cached = undefined
+/**
+ * Credentials for a SPECIFIC account id, independent of the active account.
+ * Used by per-session bindings so two conversations can run on two accounts.
+ */
+export function loadCredentialsForAccount(accountId: string, options: { force?: boolean } = {}): DoubaoCredentials {
+  const cached = cacheGet(accountId, options.force === true)
+  if (cached !== undefined) return { ...cached, accountId }
+  const read = readCredentialsById(accountId)
+  const credentials = credentialsFromRead(read)
+  cachePut(accountId, read, credentials)
+  return { ...credentials, accountId }
 }
 
 /**
- * Revoke the sealed session on disk as well.
+ * Re-load the exact account a set of credentials came from. Break/revoke paths
+ * run after the chat request boundary (cancel, socket close, orphan timer) and
+ * no longer have the DSH session id, but they must interrupt the server under
+ * the SAME account that started the turn.
+ */
+export function reloadCredentialsFor(credentials: DoubaoCredentials): DoubaoCredentials {
+  // No account id means these are injected/legacy credentials with no store
+  // entry to reload: keep them verbatim (tests and custom resolvers rely on it).
+  if (credentials.accountId === undefined) return credentials
+  return loadCredentialsForAccount(credentials.accountId)
+}
+
+/**
+ * Credentials for a DSH session: its bound account when one is set, otherwise
+ * the active account. Missing/invalid bindings fall back to the active account
+ * rather than failing the turn.
+ */
+export function loadCredentialsForSession(sessionId: string | undefined): DoubaoCredentials {
+  const accountId = accountIdForSession(sessionId)
+  if (accountId === null) return loadDoubaoCredentials()
+  return loadCredentialsForAccount(accountId)
+}
+
+/** Drop the in-memory credential cache. Used by tests and by explicit user refresh. */
+export function invalidateCredentialCache(): void {
+  credentialCache.clear()
+}
+
+/**
+ * Revoke ALL sealed sessions on disk as well.
  *
- * Called when the server refuses the session. Replacing it needs a fresh QR
- * scan, so keeping the file would only make every later request fail the same
- * way while the card still showed a signed-in account — the user's fix
- * (「重新登录」) would then look like it had no effect. Deleting it makes the
- * next request say "log in", which is the truth.
+ * Called when the server refuses the active session in a way that cannot be
+ * attributed to one account (the shim's revoke path). Replacing it needs a fresh
+ * QR scan, so keeping the file would only make every later request fail the same
+ * way while the card still showed a signed-in account. Card-level account
+ * deletion uses {@link removeAccount} instead, which keeps the other accounts.
  */
 export function clearCredentialCache(): void {
-  cached = undefined
+  credentialCache.clear()
   clearBrowserCredentials()
 }

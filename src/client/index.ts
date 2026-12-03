@@ -22,7 +22,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings-plugins/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
-import { DoubaoQuotaCard } from './DoubaoQuotaCard.tsx'
+import { DoubaoQuotaCard, DoubaoQuotaCardSafe } from './DoubaoQuotaCard.tsx'
 import type { DoubaoCardInjected } from './DoubaoQuotaCard.tsx'
 import {
   DoubaoComposerRateControl,
@@ -114,9 +114,11 @@ export function apply(ctx: DoubaoClientContext): void {
           // `inject` supplies PROPS, it does not import anything. The card is
           // written to work with `t` alone, so a host without the settings seat
           // still renders a working read-only card.
-          inject: () => settingsScope === undefined
-            ? { t }
-            : { t, settingsScope },
+          // The card reads its settings from the plugin's OWN route.
+          // Passing the host scope is what crashed the slot (2026-12-02:
+          // `slot entry crashed in settings.section: null.value`), and the
+          // card does not need it: DOUBAO_SAVE_PATH is authoritative.
+          inject: () => ({ t }),
         }, DoubaoQuotaCard))
       } catch (error: unknown) {
         // Isolated per slot: a failed registration must not take the other down.
@@ -182,9 +184,11 @@ export function apply(ctx: DoubaoClientContext): void {
           id: 'dsh-connect-doubao',
           order: 40,
           label: () => t('card.navLabel'),
-          inject: () => settingsScope === undefined
-            ? { t }
-            : { t, settingsScope },
+          // The card reads its settings through its OWN route; handing it the
+          // host scope is what crashed this slot (2026-12-02: `slot entry
+          // crashed in settings.section: Cannot read properties of null
+          // (reading 'value')`). `t` alone is enough for a working card.
+          inject: () => ({ t }),
         }, DoubaoQuotaCard))
       } catch (error: unknown) {
         console.error('[dsh-connect-doubao] settings.section failed to register (host provider unaffected):', error)

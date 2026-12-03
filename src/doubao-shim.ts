@@ -34,20 +34,36 @@ import { join } from 'node:path'
  * @module dsh-connect-doubao/shim
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import {
   ConversationStore,
+  INJECTED_CONTEXT_MARKERS,
   continuationDelta,
   isContinuation,
+  isInjectedUserMessage,
+  sessionCwdOf,
   sessionKeyOf,
 } from './doubao-session.ts'
 import {
+  BranchStore,
+  planBranchTurn,
+  selectBranchSource,
+  type SessionThread,
+} from './doubao-branch.ts'
+import {
   clearCredentialCache,
   invalidateCredentialCache,
+  loadCredentialsForAccount,
+  loadCredentialsForSession,
   loadDoubaoCredentials,
+  lockSessionAccount,
+  reloadCredentialsFor,
+  sessionAccount,
   type DoubaoCredentials,
 } from './doubao-auth.ts'
-import { chat, DoubaoUpstreamError, classifyDoubaoFailure, isInvalidParamFailure, isRetryableFailure, type ChatRequestOptions, type DoubaoErrorKind, type DoubaoImage } from './doubao-upstream.ts'
+import { breakStreamMessage, chat, createBranchConversationDetailed, DoubaoUpstreamError, classifyDoubaoFailure, fetchConversationName, fetchConversationTail, isInvalidParamFailure, isRetryableFailure, modeIdOf, submitTaskToolResult, taskWorkspaceOf, DEFAULT_BOT_ID, type ChatRequestOptions, type DoubaoErrorKind, type DoubaoImage } from './doubao-upstream.ts'
+import { pendingTasks } from './doubao-task-session.ts'
+import { trace } from './doubao-trace.ts'
 import { fetchQuota, findWindow, millisUntilReset } from './doubao-quota.ts'
 import {
   DOUBAO_IMAGE_MODEL_ID,
@@ -63,6 +79,7 @@ import {
   buildToolContract,
   parseToolCalls,
   toolResultAsText,
+  TOOL_FENCE_LANGUAGE,
   type EmulatedToolCall,
   type InboundTool,
 } from './doubao-tools.ts'
@@ -74,6 +91,20 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
 
 /** Cap on an inbound chat body. Doubao replies are short; anything larger is abuse. */
 const MAX_BODY_BYTES = 4 * 1024 * 1024
+
+/**
+ * One header as a trimmed string.
+ *
+ * Node types a header as `string | string[] | undefined`; repeated headers are
+ * joined, not picked, so a smuggled duplicate cannot silently win.
+ */
+function headerText(value: string | string[] | undefined): string | undefined {
+  const text = Array.isArray(value) ? value.join(',') : value
+  if (text === undefined) return undefined
+  const trimmed = text.trim()
+  return trimmed === '' ? undefined : trimmed
+}
+
 
 /** Streaming idle ceiling while one read is outstanding. */
 export const DOUBAO_STREAM_IDLE_TIMEOUT_MS = 300_000
@@ -176,6 +207,14 @@ export interface DoubaoShim {
   stats(): DoubaoStatsView
   /** Clear accumulated runtime session & token statistics. */
   resetStats(): void
+  /**
+   * The branch registry the sessions hook writes into.
+   *
+   * `index.ts` wraps `ctx.sessions.fork` and calls `noteFork` here; the shim
+   * consumes pending forks on the child's first turn. Shared rather than
+   * duplicated so the fork announcement and its consumption see one map.
+   */
+  branches(): BranchStore
   /** Release the port. */
   close(): Promise<void>
 }
@@ -248,19 +287,25 @@ function describeRequestedModel(key: string | undefined): {
   item_key: string
   unknown?: boolean
 } {
-  if (key === undefined) {
+  // Strip a `<provider>/` prefix first: the picker hands down `doubao/5` while
+  // every catalog key is the bare `5`. Without this the echo called a perfectly
+  // known model `unknown: true` and showed the prefixed key in the UI.
+  const bare = key === undefined
+    ? undefined
+    : (key.includes('/') ? key.slice(key.lastIndexOf('/') + 1) : key)
+  if (bare === undefined) {
     const fallback = findDoubaoModel(undefined)
     return { name: fallback.name, item_key: fallback.id }
   }
   // `known` means "this release has a display name for it", which is a narrower
   // question than "the key is real": a model the client menu discovered after this
   // build shipped is forwarded correctly but can only be echoed by its key.
-  const discovered = liveModels().find((model) => model.id === key)
-  if (discovered !== undefined) return { name: discovered.name, item_key: key }
-  const known = DOUBAO_MODELS.some((model) => model.id === key)
+  const discovered = liveModels().find((model) => model.id === bare)
+  if (discovered !== undefined) return { name: discovered.name, item_key: bare }
+  const known = DOUBAO_MODELS.some((model) => model.id === bare)
   return known
-    ? { name: findDoubaoModel(key).name, item_key: key }
-    : { name: key, item_key: key, unknown: true }
+    ? { name: findDoubaoModel(bare).name, item_key: bare }
+    : { name: bare, item_key: bare, unknown: true }
 }
 
 /**
@@ -284,29 +329,36 @@ export function requestOptions(
 } {
   const level = toDoubaoLevel(parsed.reasoning_effort)
   /**
-   * The 深度思考 switch, ON by default.
+   * The bare catalog id, with any `<provider>/` prefix removed.
    *
-   * The level the picker sends only reaches the wire as `reasoning_effort`
-   * (3/4/5), and the server ignores it for thinking unless this switch is also
-   * open: measured 2026-11-07, the same model answered with `thinking: false`
-   * while effort was already 5, because every turn went out as an ordinary one
-   * with `need_deep_think: 0`. Without this the picker's 低/中/高 is a control
-   * that changes nothing — which is exactly what it looked like.
+   * WHY THIS STRIP EXISTS. DSH addresses a model as `<provider>/<id>` — that is
+   * what the picker hands down, and `doubao/5` is a perfectly normal value on
+   * the wire. Every catalog lookup, however, is keyed on the BARE id (`5`,
+   * `seed-lite-7b`, `person-glm-5-3-261111`). Comparing the prefixed string
+   * silently missed every time, with two consequences that both looked like
+   * unrelated bugs:
    *
-   * `DSH_DOUBAO_DEEP_THINK=0` turns it back off, for the one case worth
-   * debugging that way: a thinking turn whose first token arrives much later.
+   *   1. `isTaskModel('doubao/5')` is false, so a 「工作任务」 model fell through
+   *      to the ordinary chat shape — no `runtime_type: 2`, no `tool_local`
+   *      polling, and therefore no real `tool_call`. The turn degraded to the
+   *      prompt-level tool emulation instead, which is exactly the reported
+   *      symptom: tool round trips appearing as CHAT MESSAGES in the Doubao
+   *      conversation rather than results posted to the tool-result endpoint.
+   *   2. `liveModels().find(id === 'doubao/5')` missed as well, so a discovered
+   *      `person-*` model lost its `taskMode` flag for the same reason.
    *
-   * 「工作任务」 models are deliberately left UNSET rather than sent `true`:
-   * their captured shape is `need_deep_think: 10001`, and `buildChatBody` only
-   * emits it while `deepThink` is `undefined`. Passing a boolean here would
-   * silently downgrade every task turn to the chat shape.
+   * `isImageModel` already stripped the tail; this makes the same normalisation
+   * the rule for the WHOLE path rather than one branch of it.
    */
+  const modelId = parsed.model === undefined
+    ? undefined
+    : (parsed.model.includes('/') ? parsed.model.slice(parsed.model.lastIndexOf('/') + 1) : parsed.model)
   // 「豆包 生图」 is a DSH-side alias, not a Doubao model_item_key: Doubao has no
   // model by that name. Selecting it runs an ordinary chat turn under the
   // imageGen skill, which is what makes the reply carry a creation block. The
   // carrier model is the app's own default, with deepThink forced off so
   // Seedream draws immediately instead of reasoning or answering in text.
-  if (isImageModel(parsed.model)) {
+  if (isImageModel(modelId)) {
     return {
       modelKey: SKILL_CARRIER_MODEL_ID,
       skill: 'imageGen',
@@ -316,8 +368,8 @@ export function requestOptions(
   // A model the client menu discovered but this release's static catalog does not
   // name is still a real key, and its mode comes with it: the third-party models
   // are filed under 工作任务 (mode_id "3") with no 「工作任务」 prefix to spot them.
-  const discovered = liveModels().find((model) => model.id === parsed.model)
-  const taskModel = isTaskModel(parsed.model) || discovered?.taskMode === true
+  const discovered = liveModels().find((model) => model.id === modelId)
+  const taskModel = isTaskModel(modelId) || discovered?.taskMode === true
   const think = taskModel
     ? {}
     : {
@@ -327,7 +379,12 @@ export function requestOptions(
       }
   return {
     ...think,
-    ...parsed.model === undefined ? {} : { modelKey: parsed.model },
+    // The BARE id: Doubao's `model_item_key` is `5`, never `doubao/5`. Sending
+    // the prefixed form is what produced 710022004 on this path — the server saw
+    // a model key it does not know, tied to a request that did not look like the
+    // app's, and answered with the risk challenge. Verified 2026-11-26:
+    // `model: 'doubao/5'` → 429 RISK_CHALLENGE, `model: '5'` → 200.
+    ...modelId === undefined ? {} : { modelKey: modelId },
     ...level === undefined ? {} : { reasoningLevel: level },
     // Explicit, so a discovered task model keeps 工作任务 shape (conversation_mode 2,
     // mode_id 3, 256k token limit) instead of silently becoming an ordinary chat.
@@ -462,24 +519,7 @@ function isImageModel(model: string | undefined): boolean {
  * A picture description is short and plain, so a message qualifies only when it
  * is bounded in length and carries no known marker or XML-ish wrapper.
  */
-const FRAMEWORK_MARKERS = [
-  'Current runtime context',
-  'Current working directory:',
-  'Time sampled while preparing',
-  'Elapsed since the preceding',
-  'Available skills:',
-  '[Plugin context from',
-  '[the previous turn was interrupted',
-  '<system-reminder>',
-  '<available_skills>',
-  '<mcp_catalog>',
-  '<hindsight_pages>',
-  '<hindsight_page_refresh>',
-  '<hindsight_knowledge',
-  'A skill is a reusable set of task-specific instructions',
-  'The following MCP servers are available',
-  'You are an AI agent powered by',
-]
+const FRAMEWORK_MARKERS: readonly string[] = [...INJECTED_CONTEXT_MARKERS]
 
 /** Anything longer than this is machine context, not a picture request. */
 const MAX_IMAGE_PROMPT_CHARS = 2000
@@ -514,6 +554,106 @@ export function buildImagePrompt(
     if (fallback === '') fallback = text.slice(0, MAX_IMAGE_PROMPT_CHARS)
   }
   return fallback
+}
+
+/**
+ * True when this request is DSH's own COMPACTION SUMMARIZATION call.
+ *
+ * DSH compacts a conversation by asking the CURRENT model to summarize it. When
+ * that model is Doubao, the request travels through this shim as an ordinary
+ * chat turn with the SAME session key as the work conversation — and its
+ * `conversation_id` would overwrite the stored one, so the next work turn gets
+ * hung on the summarization thread. The user sees Doubao "open a new session"
+ * with a long pasted context and the work interrupted mid-flight.
+ *
+ * The summarization system prompt is fixed and unmistakable: the compaction
+ * engine asks for an exact Markdown skeleton starting with
+ * `## Primary Request and Intent`. No legitimate user turn contains it.
+ */
+export function isCompactionSummarization(
+  messages: ReadonlyArray<{ role?: string; content?: unknown }> | undefined,
+): boolean {
+  if (!Array.isArray(messages)) return false
+  /**
+   * The instruction arrives as the FINAL USER MESSAGE, not as a system prompt.
+   *
+   * Measured 2026-12-01 against the DSH compaction engine: "The summarization
+   * model receives the system prompt and shadowed-region history ... followed by
+   * one final user message: the compaction instruction below." An earlier version
+   * of this detector looked only at `role === 'system'` and therefore never
+   * matched — every compaction still went to Doubao (35897 tokens spent on one
+   * session, and its summaries polluted the work conversation).
+   *
+   * Both roles are scanned now, and the marker is the fixed opening sentence,
+   * which no ordinary user turn contains.
+   */
+  for (const message of messages) {
+    const role = message?.role
+    if (role !== 'system' && role !== 'user') continue
+    const text = flattenContent(message.content)
+    if (text.includes('acting as a compaction engine')) return true
+    if (text.includes('## Primary Request and Intent') && text.includes('## Key Technical Concepts')) return true
+  }
+  return false
+}
+
+/**
+ * True when this is DSH's session-TITLE generation call.
+ *
+ * DSH titles a session with a separate LLM request whose system prompt starts
+ * with this fixed sentence. When the model is Doubao that request costs quota
+ * and produces a label different from the name Doubao already stores for the
+ * conversation. We answer it locally with the real Doubao name instead.
+ */
+/**
+ * Extract the first human message from DSH's title-generation request.
+ *
+ * The request body embeds the user's original messages as a JSON array:
+ *   `Generate the session title from this JSON array of human messages:\n[{"seq":10,"text":"..."}]`
+ * The user's own first sentence is the best possible title — it needs no LLM
+ * call and no Doubao round trip, and it works at seq 16 BEFORE the conversation
+ * id exists (the usual case for a fresh session).
+ */
+export function titleFromGenerationRequest(messages: ReadonlyArray<{ role?: string; content?: unknown }> | undefined): string | undefined {
+  if (!Array.isArray(messages)) return undefined
+  for (const message of messages) {
+    if (message?.role !== 'user') continue
+    const text = flattenContent(message.content)
+    const match = /\[\s*\{[\s\S]*?"text"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text)
+    if (match?.[1] === undefined) continue
+    try {
+      const decoded = JSON.parse(`"${match[1]}"`) as string
+      // Keep the text BYTE-IDENTICAL to the original user message: the caller
+      // hashes it to look up the work session's conversation id, and any
+      // whitespace normalisation would produce a different sessionKey.
+      if (decoded.trim() === '') return undefined
+      return decoded
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+export function isTitleGeneration(messages: ReadonlyArray<{ role?: string; content?: unknown }> | undefined): boolean {
+  if (!Array.isArray(messages)) return false
+  for (const message of messages) {
+    if (message?.role !== 'system') continue
+    const text = flattenContent(message.content)
+    if (text.includes('Create a concise title for an AI coding-assistant session')) return true
+  }
+  // DSH does NOT put the title system prompt in `messages[].role=system` — it
+  // passes it as a separate `system` field and sends only ONE `role=user`
+  // message: "Generate the session title from this JSON array of human
+  // messages: [...]". That message is the reliable in-transcript marker; a
+  // system-role check alone NEVER fires and the title request falls through as
+  // a normal (empty-tools) task turn, creating a SECOND Doubao conversation.
+  for (const message of messages) {
+    if (message?.role !== 'user') continue
+    const text = flattenContent(message.content)
+    if (text.startsWith('Generate the session title from this JSON array of human messages')) return true
+  }
+  return false
 }
 
 export function buildPrompt(
@@ -618,8 +758,13 @@ export function fitPromptToByteBudget<T extends { role?: string; content?: unkno
 }
 
 export interface DoubaoShimOptions {
-  /** Resolve credentials per request, so a re-login is picked up without a restart. */
-  resolveCredentials?: () => DoubaoCredentials
+  /**
+   * Resolve credentials per request, so a re-login is picked up without a
+   * restart. Receives the DSH session id (when present) so a conversation bound
+   * to a specific account keeps using that account. The default resolver honours
+   * the same per-session binding.
+   */
+  resolveCredentials?: (sessionId?: string) => DoubaoCredentials
   /**
    * Whether to simulate tool calling in the prompt.
    *
@@ -719,19 +864,78 @@ function revokeSession(): void {
  */
 export function createRequestLifecycle(
   res: ServerResponse,
-  options: { idleMs?: number } = {},
+  options: { idleMs?: number; onCancel?: () => void } = {},
 ): { signal: AbortSignal; onActivity: () => void; clientGone: () => boolean; release: () => void } {
   const idleMs = options.idleMs ?? DOUBAO_STREAM_IDLE_TIMEOUT_MS
+  const onCancel = options.onCancel
   const abort = new AbortController()
   let gone = false
   const onClose = (): void => {
-    // `close` also fires after a normal end; only a close before the response
-    // finished means the caller left.
+    /**
+     * A cancellation does NOT reliably surface as a `close` on the response:
+     * by the time the host stops a turn, this request has usually already
+     * completed (a task turn returns its tool_calls and ends), so
+     * `writableEnded` is true and an early return would hide every stop.
+     *
+     * The SOCKET closing is the signal that the caller is really gone, so it
+     * is checked as well. Logged because "no abort ever fired" is otherwise
+     * indistinguishable from "the host never cancelled".
+     */
+    trace('lifecycle', 'response close', { writableEnded: res.writableEnded, destroyed: res.destroyed })
+    // `close` also fires after a normal end; only a close before the
+    // response finished means the caller left.
     if (res.writableEnded) return
+    if (gone) return
     gone = true
+    trace('lifecycle', 'client gone — aborting upstream')
+    if (onCancel !== undefined) onCancel()
     abort.abort()
   }
   res.on('close', onClose)
+  /**
+   * THE SOCKET CLOSING IS THE CANCELLATION — but only while a task is
+   * still suspended.
+   *
+   * A stopped task turn has usually already written its response (it
+   * returns tool_calls and ends), so `writableEnded` is true and the
+   * response-close handler ignores it. The socket closing afterwards is
+   * the remaining evidence the caller left.
+   *
+   * The guard matters: keep-alive teardown also closes sockets, and
+   * interrupting a live task on an idle-connection recycle would be worse
+   * than missing a stop. Only a socket that closes while THIS request is
+   * mid-flight (response not ended) is unambiguous, so that is what is
+   * acted on here; the task path additionally checks for a suspended
+   * pending entry before interrupting.
+   */
+  res.req?.on('aborted', () => {
+    if (gone) return
+    gone = true
+    trace('lifecycle', 'request aborted — cancellation')
+    if (onCancel !== undefined) onCancel()
+    abort.abort()
+  })
+  /**
+   * THE SOCKET CLOSING, with no `writableEnded` guard.
+   *
+   * A stopped task turn has ALREADY written its response (it returns the
+   * tool_calls and ends), so `writableEnded` is true in exactly the case this
+   * exists for — measured 2026-12-02 19:34:52 `response close
+   * {writableEnded: true}` then 19:34:56 `socket close`, no break sent.
+   *
+   * `abort()` is deliberately NOT called here: an already-finished request
+   * has nothing left to abort, and aborting one would make a normal
+   * keep-alive teardown look like a cancellation. Only `onCancel` runs, and
+   * it decides from the SUSPENDED TASK state whether this was a stop.
+   */
+  const onSocketClose = (): void => {
+    if (gone) return
+    gone = true
+    trace('lifecycle', 'socket closed')
+    if (onCancel !== undefined) onCancel()
+  }
+  res.socket?.on('close', onSocketClose)
+
   let timer: ReturnType<typeof setTimeout> | undefined
   const disarm = (): void => {
     if (timer !== undefined) clearTimeout(timer)
@@ -750,6 +954,7 @@ export function createRequestLifecycle(
   const release = (): void => {
     disarm()
     res.off('close', onClose)
+    res.socket?.off('close', onSocketClose)
   }
   res.once('finish', release)
   res.once('close', release)
@@ -758,16 +963,104 @@ export function createRequestLifecycle(
 }
 
 export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
-  const resolveCredentials = options.resolveCredentials ?? loadDoubaoCredentials
+  /**
+   * How long a suspended task may sit with no follow-up request before it is
+   * treated as CANCELLED. DSH re-enters within milliseconds of a tool result,
+   * so a gap this long means the user stopped the turn.
+   */
+  const ORPHAN_BREAK_MS = 12_000
+  const orphanTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+  /**
+   * The reply id currently generating for each session, kept OUTSIDE the
+   * request that discovered it.
+   *
+   * A cancellation can arrive before the task has parked (the 800 ms turn
+   * start-up plus the first poll), so `pendingTasks` is still empty while the
+   * id is already known from the SSE ACK. Without this map that stop could
+   * not be forwarded upstream at all.
+   */
+  const liveReplies = new Map<string, { conversationId: string; replyMessageId: string }>()
+
+  /**
+   * Interrupt the server when a suspended task is abandoned.
+   *
+   * WHY THIS IS NEEDED. A stop does not reach this process as a cancellation:
+   * the task request already returned its tool_calls and the response ended,
+   * so no `close`/abort fires (measured 2026-12-02: zero break attempts, and
+   * Doubao kept dispatching tools). The one observable fact is that DSH stops
+   * calling back, so a timer started at suspension is the reliable detector.
+   */
+  const scheduleOrphanBreak = (key: string | undefined): void => {
+    if (key === undefined) return
+    const existing = orphanTimers.get(key)
+    if (existing !== undefined) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      orphanTimers.delete(key)
+      const pending = pendingTasks.get(key)
+      if (pending === undefined) return
+      if (pending.replyMessageId === '' || pending.conversationId === '') return
+      trace('shim', 'suspended task abandoned — breaking server reply', { conv: pending.conversationId.slice(0, 10) })
+      pendingTasks.clear(key)
+      void breakStreamMessage(
+        pending.accountId === undefined
+          ? loadDoubaoCredentials()
+          : loadCredentialsForAccount(pending.accountId),
+        {
+          conversationId: pending.conversationId,
+          replyMessageId: pending.replyMessageId,
+        },
+      ).then((ok) => {
+        trace('shim', 'orphan break result', { ok })
+      })
+    }, ORPHAN_BREAK_MS)
+    timer.unref?.()
+    orphanTimers.set(key, timer)
+  }
+
+  /** A follow-up arrived: the task is alive, so cancel any orphan timer. */
+  const clearOrphanBreak = (key: string | undefined): void => {
+    if (key === undefined) return
+    const timer = orphanTimers.get(key)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      orphanTimers.delete(key)
+    }
+  }
+
+  // Default honours per-session account bindings; a conversation created on
+  // account B keeps using B even after the active account changes elsewhere.
+  const resolveCredentials = options.resolveCredentials ?? loadCredentialsForSession
 
   /**
    * Doubao conversation ids by transcript opening.
    *
    * The Harness resends the whole transcript every turn, so continuity has to be
    * inferred; see `doubao-session.ts` for the rule and why it is conservative.
-   * Kept per shim (i.e. per host process) — a restart simply starts new threads.
+   *
+   * Persisted to disk next to the plugin settings: a host restart must not turn
+   * a long-lived session into a brand-new conversation upstream — the user sees
+   * 「开了个新会话」 instead of the thread continuing.
    */
-  const sessions = new ConversationStore()
+  const sessions = new ConversationStore(
+    undefined,
+    undefined,
+    join(homedir(), '.dsh', 'dsh-connect-doubao-conversations.json'),
+  )
+  /**
+   * DSH session id → upstream thread, plus the forks the sessions hook announced.
+   *
+   * WHY A SECOND STORE. `ConversationStore` is keyed by a transcript opening,
+   * and a FORK's child has the parent's opening BY CONSTRUCTION — that is what a
+   * fork is. Only the DSH session id can tell the two apart, and it arrives as
+   * the `session_id` header pi-ai sends (compat flags in `doubao-adapter.ts`).
+   * See `doubao-branch.ts` for the branch protocol and the enable rule.
+   */
+  const branches = new BranchStore(
+    undefined,
+    undefined,
+    join(homedir(), '.dsh', 'dsh-connect-doubao-branches.json'),
+  )
   const statsTracker = options.stats ?? new DoubaoStatsTracker()
 
   /** Prompt-level tool calling; ON by default so Doubao can drive local tools. */
@@ -839,6 +1132,25 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     // A socket that already went away must not be written to: the client asked
     // for nothing and the write only produces EPIPE noise.
     if (res.writableEnded || res.destroyed) return
+    /**
+     * A CLIENT CANCELLATION MUST NOT LOOK RETRYABLE.
+     *
+     * Aborting the upstream produces a transport error, which this shim
+     * classifies as `network` and reports with a retryable code. pi-ai then
+     * retries the turn — and the retry opens a BRAND-NEW Doubao task that
+     * keeps working after the user pressed stop (measured 2026-12-03:
+     * `request start` 69 ms before the cancel, then a fresh `turn begin` with
+     * `conversationId: "(new)"` and a new reply id).
+     *
+     * The user asked for this turn to end, so it is final: no error body (the
+     * socket is gone anyway) and an explicit non-retryable header.
+     */
+    // The socket being gone means nobody is waiting for an error, and
+    // reporting one would invite a retry of work the user stopped.
+    if (res.destroyed || res.socket?.destroyed === true) {
+      trace('shim', 'turn ended by client cancellation — not retryable')
+      return
+    }
     const kind: DoubaoErrorKind = error instanceof DoubaoUpstreamError
       ? classifyDoubaoFailure(error)
       : 'network'
@@ -872,7 +1184,10 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     prompt: string,
     parsed: InboundChatRequest,
     upstreamOptions: ChatRequestOptions,
-    remember: (conversationId: string | undefined) => void,
+    remember: (
+      conversationId: string | undefined,
+      result?: { messageId?: string | undefined; replyMessageId?: string | undefined },
+    ) => void,
     forget: () => void,
     emulate: boolean,
     lifecycle: {
@@ -889,6 +1204,21 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       isContinuationTurn: boolean
       cachedPrefixMessages: number
       emulatedContractText: string
+      /**
+       * 「工作任务」 turn.
+       *
+       * The decode window cannot use `firstTokenAt → completedAt` here: the
+       * agent's generation happens across the WHOLE background tool loop (often
+       * minutes), but its answer text arrives in ONE `onText` burst at the very
+       * end. That burst sets `firstTokenAt` milliseconds before `completedAt`,
+       * and `tokens / 0.00xs` produced absurd readouts like 72,273 tok/s. The
+       * honest window for a task turn is the full turn duration.
+       */
+      isTaskTurn?: boolean
+      /** Reply handle carried from a previous leg, for break-on-cancel. */
+      replyMessageId?: string
+      /** Conversation the reply belongs to. */
+      conversationId?: string
     },
   ): Promise<void> {
     res.writeHead(200, {
@@ -900,6 +1230,40 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     const chunkId = `doubao-${randomBytes(8).toString('hex')}`
     const created = Math.floor(Date.now() / 1000)
     const chatStartedAt = Date.now()
+    /** Credentials this turn runs on, for same-account cancel/orphan breaks. */
+    const turnCredentials = (upstreamOptions as ChatRequestOptions & { credentials?: DoubaoCredentials }).credentials
+    /**
+     * The assistant reply id last seen on the stream, kept so a client
+     * cancellation can interrupt the SERVER (closing our socket does not).
+     */
+    let lastKnownReply: { conversationId: string; replyMessageId: string } | undefined =
+      (accounting.replyMessageId !== undefined && accounting.replyMessageId !== '')
+        ? { conversationId: accounting.conversationId ?? '', replyMessageId: accounting.replyMessageId }
+        : undefined
+    /**
+     * Interrupt the SERVER when this request is cancelled.
+     *
+     * Closing our socket does not stop Doubao: the server keeps generating
+     * and its agent keeps dispatching tools into a conversation nobody
+     * reads. Wired to the abort SIGNAL (not the catch block) because a
+     * cancellation often settles without throwing, and a task turn's work
+     * happens in a background pump that never re-enters the catch.
+     */
+    const breakOnAbort = (): void => {
+      if (lastKnownReply === undefined) return
+      const target = lastKnownReply
+      lastKnownReply = undefined
+      void breakStreamMessage(
+        turnCredentials === undefined
+          ? loadDoubaoCredentials()
+          : reloadCredentialsFor(turnCredentials),
+        target,
+      ).then((ok) => {
+        trace('shim', 'doubao reply break on client cancel', { ok, conv: target.conversationId.slice(0, 10) })
+      })
+    }
+    if (lifecycle.signal.aborted) breakOnAbort()
+    else lifecycle.signal.addEventListener('abort', breakOnAbort, { once: true })
     let firstTokenAt: number | null = null
     const markFirstToken = (): void => {
       if (firstTokenAt === null) firstTokenAt = Date.now()
@@ -998,23 +1362,56 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       }
       // Only a completed turn teaches us the thread id; a failed one leaves the
       // previous mapping alone so the next attempt can still continue it.
-      remember(result.conversationId)
+      // Keep the reply handle so a later cancellation can interrupt the
+      // SERVER, not just our socket.
+      if (result.replyMessageId !== undefined && result.conversationId !== undefined
+        && result.replyMessageId !== '' && result.conversationId !== '') {
+        lastKnownReply = { conversationId: result.conversationId, replyMessageId: result.replyMessageId }
+        // Mirror into the shim-level map so a cancellation that arrives
+        // before the next park can still interrupt this reply.
+        if (accounting.sessionKey ?? '' !== undefined) liveReplies.set(accounting.sessionKey ?? '', lastKnownReply)
+      }
+      remember(result.conversationId, result)
       if (!roleSent) sendChunk({ choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
 
       let finishReason = 'stop'
       let visibleAnswerText = result.text
       let calls: EmulatedToolCall[] = []
-      if (emulate) {
-        const parsedCalls = parseToolCalls(result.text, parsed.tools ?? [])
-        // A 「工作任务」 turn does not answer with a fence: the server dispatches
-        // workspace commands and the tool_local responder hands back the calls it
-        // bridged. Those are already DSH calls, so they join the fenced ones
-        // instead of being dropped on the floor.
-        calls = [...parsedCalls.calls, ...(result.toolCalls ?? [])]
+      /**
+       * TASK TURNS EMIT TOOLS TOO — and they must not depend on `emulate`.
+       *
+       * `emulate` describes the PROMPT-LEVEL fallback (a ```doubao-tool fence the
+       * model is asked to write, parsed back out). A 「工作任务」 turn never uses
+       * that: its tools are real `tool_call` frames from the server, already
+       * converted to DSH calls by `taskToolCallToDshCall`. Gating this block on
+       * `emulate` therefore dropped exactly the calls the task path had just
+       * produced, and the host saw a task that "answered nothing".
+       */
+      const serverCalls = result.toolCalls ?? []
+      if (process.env.DSH_DOUBAO_TRACE_TASK === '1') process.stderr.write('[shim] result.toolCalls=' + serverCalls.length + ' emulate=' + emulate + '\n')
+      if (emulate || serverCalls.length > 0) {
+        const parsedCalls = emulate
+          ? parseToolCalls(result.text, parsed.tools ?? [])
+          : { calls: [] as EmulatedToolCall[], text: result.text, rejectedCalls: false }
+        calls = [...parsedCalls.calls, ...serverCalls]
         visibleAnswerText = parsedCalls.text
-        const visible = parsedCalls.text.trim() === '' ? ' ' : parsedCalls.text
-        if (parsedCalls.text.trim() !== '' || calls.length > 0) markFirstToken()
-        sendChunk({ choices: [{ index: 0, delta: { content: visible }, finish_reason: null }] })
+        /**
+         * A TURN THAT ONLY HANDS OVER TOOLS SENDS NO CONTENT.
+         *
+         * The old code sent a single space (`' '`) as the visible delta so the
+         * stream "had" a first token. DSH reads a response whose only content is
+         * whitespace as EMPTY and reports
+         * `model "…" returned a completed response with no content`, then retries
+         * and finally surfaces a failure — even though the `tool_calls` item in
+         * the same frame was valid and the host went on to run it. Emitting no
+         * content delta at all, with `finish_reason: 'tool_calls'`, is both honest
+         * and what the host expects for a pure tool turn.
+         */
+        const hasVisibleText = parsedCalls.text.trim() !== ''
+        if (hasVisibleText || calls.length > 0) markFirstToken()
+        if (hasVisibleText) {
+          sendChunk({ choices: [{ index: 0, delta: { content: parsedCalls.text }, finish_reason: null }] })
+        }
         calls.forEach((call: EmulatedToolCall, index: number) => {
           sendChunk({
             choices: [{
@@ -1032,6 +1429,74 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           })
         })
         if (calls.length > 0) finishReason = 'tool_calls'
+        /**
+         * Park the task so the next request can finish it.
+         *
+         * The first call is the one DSH is about to run. `result.conversationId`
+         * is the thread the server issued for THIS turn; `uniqueKey` is the key it
+         * was opened under. Both are needed to post the result and resume polling.
+         *
+         * The store key travels INSIDE `upstreamOptions` (`taskSessionKey`), not
+         * as a closure variable: this code runs in a helper that the chat handler
+         * calls, and the transcript-derived key is only known to the caller.
+         */
+        const parkKey = (upstreamOptions as { taskSessionKey?: string | undefined }).taskSessionKey
+        /**
+         * PARK WITH THE KEY THE REQUEST ACTUALLY USED — not the one we passed in.
+         *
+         * A FRESH task turn is given `uniqueKey: ''` and `runTaskTurn` adopts the
+         * key `buildChatBody` minted, returning it back. Parking the EMPTY input
+         * instead built message ids like `:device:aid:message:0`, which the server
+         * cannot resolve — the result was rejected, the resumed turn came back
+         * empty, and DSH reported "completed response with no content".
+         */
+        const taskState = upstreamOptions.taskState
+        const usedKey = result.uniqueKey ?? taskState?.uniqueKey ?? ''
+        if (result.toolCalls !== undefined && result.toolCalls.length > 0 && taskState !== undefined && usedKey !== '') {
+          trace('shim', 'task suspended — tool handed to DSH', { parkKey, uniqueKey: usedKey, toolCallId: result.toolCalls[0]!.id, sandboxId: result.sandboxId })
+          trace('shim', 'park reply id', { replyId: (result.replyMessageId ?? '').slice(0, 12), hasResult: result.replyMessageId !== undefined })
+          pendingTasks.set(parkKey, {
+            uniqueKey: usedKey,
+            conversationId: result.conversationId ?? '',
+            accountId: turnCredentials?.accountId,
+            nextSeq: result.nextSeq ?? 1,
+            toolSeq: result.toolSeq ?? 0,
+            // The sandbox the runtime declared. Parking `''` made every result
+            // arrive for a sandbox the server could not resolve, and the task
+            // agent reported the tool as failed even though the host ran it.
+            sandboxId: result.sandboxId ?? '',
+            toolCallId: result.toolCalls[0]!.id,
+            // SERVER spelling: `read`/`bash` is the DSH name, `Read`/`Bash` the one
+            // Doubao must see when the result comes back.
+            toolName: result.serverToolName ?? result.toolCalls[0]!.name,
+            workspace: taskWorkspaceOf(upstreamOptions),
+            streamLastId: 0,
+            streamText: result.parkedText ?? '',
+            emittedTextLen: result.emittedTextLen ?? (result.parkedText?.length ?? 0),
+            // Carried across legs so a cancellation can interrupt the SERVER.
+            replyMessageId: result.replyMessageId ?? '',
+            stream: result.parkedStream,
+            streamState: result.parkedState,
+            awaitingToolResult: true,
+            at: Date.now(),
+          })
+          /**
+           *
+           */
+        } else if (parkKey !== undefined && taskState !== undefined) {
+          /**
+           * THE TASK FINISHED — drop the parked entry.
+           *
+           * A completed `agent_finished` leg left its pending record in the map.
+           * The NEXT task in the same DSH session then matched the stale record
+           * (its transcript still contains the old `role:"tool"` messages), the
+           * shim resumed the OLD conversation and returned the OLD answer — the
+           * new task never reached Doubao at all. Clearing here makes the next
+           * user message start a fresh task.
+           */
+          pendingTasks.clear(parkKey)
+          trace('shim', 'task finished — pending cleared', { parkKey })
+        }
       }
       // Generated images have no place on the OpenAI assistant side, so they are
       // appended to the text as Markdown — which is both what the user sees and
@@ -1055,7 +1520,15 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         ...(calls.length > 0 ? { toolCalls: calls } : {}),
       })
       const ttftMs = firstTokenAt === null ? null : Math.max(0, firstTokenAt - chatStartedAt)
-      const decodeMs = firstTokenAt === null ? 0 : Math.max(0, completedAt - firstTokenAt)
+      /**
+       * The decode window for a task turn spans the WHOLE turn: generation ran
+       * across the background tool loop; only its delivery was bursty at the end.
+       * Measuring from the final burst's `firstTokenAt` collapsed the window to a
+       * few milliseconds and produced readouts like 72,273 tok/s.
+       */
+      const decodeMs = accounting.isTaskTurn === true
+        ? Math.max(0, completedAt - chatStartedAt)
+        : firstTokenAt === null ? 0 : Math.max(0, completedAt - firstTokenAt)
       const durationMs = Math.max(0, completedAt - chatStartedAt)
       statsTracker.recordSuccess({
         model: accounting.modelId,
@@ -1102,8 +1575,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         revokeSession()
       }
       // The client hung up (Stop button, window closed, Harness shutting down).
-      // Nothing to report and nobody listening — writing here only produces
-      // EPIPE noise, and the upstream call has already been aborted.
+      // NOTE: interrupting the SERVER on cancellation is wired to the abort
+      // signal below, NOT here. A cancellation frequently settles the request
+      // without throwing (the task pump ends normally), so a catch-only hook
+      // never ran — observed 2026-12-02: Doubao kept dispatching tools after
+      // the user pressed stop and the trace showed no break attempt at all.
       if (lifecycle.clientGone()) return
       // The response has already begun, so the failure can only be reported
       // inside the stream. An error chunk is what pi-ai surfaces to the user.
@@ -1121,6 +1597,26 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    /**
+     * Per-request lifecycle diagnostics.
+     *
+     * A stop in DSH has to reach this process somehow, and which of `close`,
+     * `aborted`, or an outright missing event it uses is not documented. These
+     * lines record the facts so the next run shows exactly what happens.
+     */
+    const reqId = randomBytes(4).toString('hex')
+    trace('http', 'request start', { reqId, method: req.method, url: (req.url ?? '').slice(0, 60) })
+    const sock = req.socket
+    for (const ev of ['close', 'end', 'error', 'timeout', 'finish'] as const) {
+      sock.on(ev as never, () => { trace('http', 'socket ' + ev, { reqId }) })
+    }
+    for (const ev of ['error', 'timeout', 'aborted'] as const) {
+      res.on(ev as never, () => { trace('http', 'response ' + ev, { reqId }) })
+    }
+    req.on('aborted', () => { trace('http', 'request aborted', { reqId }) })
+    req.on('close', () => { trace('http', 'request close', { reqId, complete: req.complete }) })
+    res.on('close', () => { trace('http', 'response close', { reqId, writableEnded: res.writableEnded, destroyed: res.destroyed }) })
+    res.on('finish', () => { trace('http', 'response finish', { reqId }) })
     try {
       if (!hostIsLoopback(req.headers.host)) {
         writeOpenAIError(res, 403, 'host_not_allowed', 'Host header must name the loopback interface')
@@ -1143,7 +1639,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       // Read-only quota view for the plugin UI. Never returns credentials.
       if (req.method === 'GET' && url.startsWith('/quota')) {
-        const quota = await fetchQuota(options.resolveCredentials !== undefined ? { credentials: resolveCredentials() } : {})
+        const quota = await fetchQuota({ credentials: resolveCredentials(undefined) })
         const packageWindow = findWindow(quota, 'package')
         const fiveHour = findWindow(quota, 'five_hour')
         const weekly = findWindow(quota, 'weekly')
@@ -1192,7 +1688,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         return
       }
 
-      const credentials = resolveCredentials()
+      // pi-ai stamps the DSH session id as `session_id` (session-affinity headers
+      // are on in doubao-adapter.ts). Read it BEFORE resolving credentials so the
+      // right account is used for this conversation.
+      const dshSessionId = headerText(req.headers.session_id)
+
+      const credentials = resolveCredentials(dshSessionId)
       if (!credentials.ok) {
         writeOpenAIError(res, 401, 'session_dead', credentials.reason ?? 'Doubao is not signed in')
         return
@@ -1214,9 +1715,314 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       const imageModel = isImageModel(parsed.model)
       const selectedOptions = requestOptions(parsed)
+      /**
+       * The DSH SESSION's real working directory, read from the transcript.
+       *
+       * WHY IT IS RESOLVED HERE. A 「工作任务」 turn must declare a workspace
+       * the server can plan against, and the plugin used to declare
+       * `process.cwd()` — the DSH HOST's start-up directory. Under the Desktop
+       * shell that is the PROFILE folder (`~/.dsh/profiles/desktop`), because
+       * the Host is spawned with `cwd` set to the profile. Doubao therefore
+       * answered "your workspace is ~/.dsh/profiles/desktop" while the
+       * session's actual cwd was a project directory.
+       *
+       * The Harness contributes the working directory as user context
+       * (`Current working directory: …`), so it is already in the transcript —
+       * no host change needed. When the transcript carries no such line the
+       * value stays undefined and `taskWorkspaceOf` keeps its own fallback.
+       */
+      const sessionCwd = sessionCwdOf(parsed.messages)
+      /**
+       * Whether this turn is a 「工作任务」.
+       *
+       * Read from the SAME options object that goes upstream, not recomputed:
+       * `requestOptions` already resolves the model against the live catalog, so
+       * a discovered `person-*` model filed under 工作任务 (`mode_id: "3"`, no
+       * 「工作任务」 prefix in its name) is correctly counted as a task here.
+       */
+      const isTaskTurn = selectedOptions.taskMode === true
+      /**
+       * DSH's own compaction-summarization call (also served by this shim when
+       * the configured model is Doubao). Must NOT touch conversation continuity:
+       * it would overwrite the work thread's stored id with the summary thread's
+       * id, which is exactly the "new session + pasted context" symptom.
+       */
+      const isCompactionCall = isCompactionSummarization(parsed.messages)
+      if (isCompactionCall) {
+        trace('shim', 'compaction summarization INTERCEPTED — no Doubao traffic', {
+          sessionKey: sessionKeyOf(parsed.messages)?.slice(0, 8),
+          stream: parsed.stream === true,
+        })
+        /**
+         * Answer DSH's compaction summarization locally, WITHOUT sending anything
+         * to Doubao.
+         *
+         * A 工作任务 keeps its context on the Doubao server, keyed by
+         * conversation_id; the client sends only the user's current sentence. The
+         * local transcript DSH wants to summarize is NOT what Doubao sees, so a
+         * Doubao-generated checkpoint is useless AND pollutes the Doubao session
+         * (measured in capture 2026-12-01: a 1802-char compaction prompt and a
+         * 10k-char checkpoint landed in the work conversation).
+         *
+         * We still return a valid completion so DSH finishes its compaction step
+         * cleanly. Any acknowledged, short summary is enough — DSH only stores it
+         * locally; nothing here goes back to Doubao.
+         */
+        const localSummary = [
+          '## Primary Request and Intent',
+          '- (none) — 本机上下文由豆包服务端按 conversation_id 维护；客户端不发送历史。',
+          '## Key Technical Concepts',
+          '- Doubao 工作任务：工具调用与 SSE 文本经 DSH 转发；上下文在豆包云端。',
+          '## Files and Code',
+          '- (none)',
+          '## Errors and Fixes',
+          '- (none)',
+          '## Pending Jobs',
+          '- (none)',
+          '## Current Work',
+          '- (none)',
+          '## Next Step',
+          '- 继续当前豆包工作任务。',
+          '## Critical Context',
+          '- 该请求为 DSH 本地压缩，已在插件侧拦截，未发送给豆包。',
+        ].join('\n')
+        const summaryId = `doubao-compact-${randomBytes(8).toString('hex')}`
+        const summaryModel = typeof parsed.model === 'string'
+          ? (parsed.model.includes('/') ? parsed.model.slice(parsed.model.lastIndexOf('/') + 1) : parsed.model)
+          : 'doubao'
+        if (parsed.stream !== false) {
+          // OpenAI SSE: one content chunk + finish chunk + [DONE].
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache',
+            connection: 'keep-alive',
+          })
+          const created = Math.floor(Date.now() / 1000)
+          const chunk = (choices: unknown[], usage?: unknown): void => {
+            res.write(`data: ${JSON.stringify({
+              id: summaryId,
+              object: 'chat.completion.chunk',
+              created,
+              model: summaryModel,
+              choices,
+              ...(usage !== undefined ? { usage } : {}),
+            })}\n\n`)
+          }
+          chunk([{ index: 0, delta: { role: 'assistant', content: localSummary }, finish_reason: null }])
+          const usage = resolveChatUsage({
+            messages: parsed.messages ?? [],
+            ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
+            answerText: localSummary,
+          })
+          chunk([], usage.openai)
+          chunk([{ index: 0, delta: {}, finish_reason: 'stop' }])
+          res.write('data: [DONE]\n\n')
+          res.end()
+        } else {
+          // Non-streaming OpenAI completion.
+          const usage = resolveChatUsage({
+            messages: parsed.messages ?? [],
+            ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
+            answerText: localSummary,
+          })
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({
+            id: summaryId,
+            object: 'chat.completion',
+            created: Math.floor(Date.now() / 1000),
+            model: summaryModel,
+            choices: [{ index: 0, message: { role: 'assistant', content: localSummary }, finish_reason: 'stop' }],
+            usage: usage.openai,
+          }))
+        }
+        return
+      }
+
+      /**
+       * Answer DSH's session-title generation with the name Doubao already has.
+       *
+       * DSH titles a session ~1s AFTER the work request, when the Doubao
+       * conversation id already exists in our store. Forward the title request
+       * to Doubao WITH that id (continueConversation) so it reuses the SAME
+       * conversation — Doubao generates a concise title and NO second session
+       * is created. Only when no id is available do we fall back to a local
+       * answer from the embedded user message.
+       */
+      if (isTitleGeneration(parsed.messages)) {
+        // The title request's own transcript is the meta-question
+        // ("Generate the session title from this JSON array…"), so its
+        // sessionKey does NOT match the work session's. Recover the real key
+        // from the first human message embedded in the request instead.
+        const embeddedUser = titleFromGenerationRequest(parsed.messages)
+        const workKey = embeddedUser === undefined
+          ? sessionKeyOf(parsed.messages)
+          : sessionKeyOf([{ role: 'user', content: embeddedUser }])
+        const titleConvId = workKey === undefined ? undefined : sessions.get(workKey)?.conversationId
+        let titleText: string | undefined
+        if (titleConvId !== undefined && titleConvId !== '') {
+          // The conversation name Doubao assigned is its OWN concise title —
+          // exactly what the user sees in the Doubao session list, and what DSH
+          // should show too. Read it through the lightweight info endpoint.
+          titleText = await fetchConversationName(credentials, titleConvId)
+        }
+        if (titleText === undefined || titleText === '') {
+          titleText = embeddedUser
+        }
+        if (titleText !== undefined && titleText !== '') {
+          trace('shim', 'session title answered', {
+            source: titleConvId !== undefined && titleConvId !== '' ? 'doubao-name' : 'user-message',
+            name: titleText.slice(0, 30),
+          })
+          const titleId = `doubao-title-${randomBytes(8).toString('hex')}`
+            const titleModel = typeof parsed.model === 'string'
+              ? (parsed.model.includes('/') ? parsed.model.slice(parsed.model.lastIndexOf('/') + 1) : parsed.model)
+              : 'doubao'
+            if (parsed.stream !== false) {
+              res.writeHead(200, {
+                'content-type': 'text/event-stream; charset=utf-8',
+                'cache-control': 'no-cache',
+                connection: 'keep-alive',
+              })
+              const created = Math.floor(Date.now() / 1000)
+              const chunk = (choices: unknown[], usage?: unknown): void => {
+                res.write(`data: ${JSON.stringify({
+                  id: titleId, object: 'chat.completion.chunk', created,
+                  model: titleModel, choices, ...(usage !== undefined ? { usage } : {}),
+                })}\n\n`)
+              }
+              chunk([{ index: 0, delta: { role: 'assistant', content: titleText }, finish_reason: null }])
+              const usage = resolveChatUsage({
+                messages: parsed.messages ?? [],
+                ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
+                answerText: titleText,
+              })
+              chunk([], usage.openai)
+              chunk([{ index: 0, delta: {}, finish_reason: 'stop' }])
+              res.write('data: [DONE]\n\n')
+              res.end()
+            } else {
+              const usage = resolveChatUsage({
+                messages: parsed.messages ?? [],
+                ...(parsed.tools !== undefined ? { tools: parsed.tools } : {}),
+                answerText: titleText,
+              })
+              res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+              res.end(JSON.stringify({
+                id: titleId, object: 'chat.completion', created: Math.floor(Date.now() / 1000),
+                model: titleModel,
+                choices: [{ index: 0, message: { role: 'assistant', content: titleText }, finish_reason: 'stop' }],
+                usage: usage.openai,
+              }))
+            }
+            return
+          }
+        trace('shim', 'session title — no name available, falling back')
+      }
+
+      /**
+       * `dshSessionId` is resolved near the top of the chat handler (before
+       * credentials) so the per-session account binding is honoured. It is the
+       * ONLY signal that can tell a forked child apart from its parent: both
+       * carry the same opening message, so the transcript hash cannot.
+       */
+
+      /**
+       * 「分支」 — give a forked DSH session its own Doubao conversation.
+       *
+       * A fork's child is server-side identical to "the parent, one turn later",
+       * so without this it would append its first turn to the PARENT's thread
+       * (see `doubao-branch.ts`). The sessions hook records the fork; this is
+       * where it is consumed, once, on the child's first real turn.
+       *
+       * ENABLE RULE: the hook only records a fork when the parent ran on this
+       * plugin (`branchGate`), and `branchableFor` additionally requires the
+       * parent's conversation to be in our registry — i.e. 「上个会话是豆包插件
+       * 发出」. Everything else keeps the ordinary new-conversation path.
+       *
+       * FAILURE IS SAFE: any error (no fork point, endpoint refused, network)
+       * drops the pending fork and lets the turn continue as a fresh
+       * conversation — the exact behaviour before this feature existed.
+       */
+      let branch: { conversationId: string; from: number; delta: Array<{ role?: string; content?: unknown }> } | undefined
+      // NOTE: no `!browserRelayEnabled()` guard here. A fork child MUST continue
+      // a specific server-side conversation; browser relay navigates to a fresh
+      // chat page each turn and cannot do that. The upstream relay decision is
+      // disabled for pending forks (see doubao-upstream.ts), so by the time a
+      // fork child arrives here it is on the Node path.
+      if (!isCompactionCall && !imageModel && dshSessionId !== undefined) {
+        const candidate = branches.branchableFor(dshSessionId)
+        if (candidate !== undefined) {
+          const plan = planBranchTurn(candidate.fork, parsed.messages)
+          if (plan === undefined) {
+            trace('shim', 'branch skipped — no delta to send', {
+              parent: candidate.fork.parentSessionId.slice(0, 10),
+              inherited: candidate.fork.inheritedMessages,
+            })
+            branches.consumeFork(dshSessionId)
+          } else if (candidate.fork.branchConversationId !== undefined && candidate.fork.branchConversationId !== '') {
+            // The hook already created the Doubao branch at fork time (so it
+            // appeared in the client the instant the user clicked 「分支」).
+            // Continue it directly — do NOT create a second branch.
+            branch = {
+              conversationId: candidate.fork.branchConversationId,
+              from: plan.from,
+              delta: plan.delta,
+            }
+            branches.consumeFork(dshSessionId)
+            trace('shim', 'branch reused — child continues the eagerly created branch', {
+              parent: candidate.fork.parentSessionId.slice(0, 10),
+              branch: candidate.fork.branchConversationId.slice(0, 10),
+              inherited: plan.from,
+              delta: plan.delta.length,
+            })
+          } else {
+            // Older fork records (no eager branch): create it now, on first
+            // turn. Keeps compatibility with forks armed before this upgrade.
+            const recorded = candidate.fork.sourceMessageId !== ''
+              ? candidate.fork.sourceMessageId
+              : selectBranchSource(candidate.parent.turns, candidate.fork.inheritedMessages)?.replyMessageId
+            const sourceMessageId = recorded !== undefined && recorded !== ''
+              ? recorded
+              : (await fetchConversationTail(credentials, candidate.fork.sourceConversationId)).lastMessageId
+            if (sourceMessageId === undefined || sourceMessageId === '') {
+              trace('shim', 'branch skipped — no usable fork point', {
+                parent: candidate.fork.parentSessionId.slice(0, 10),
+                inherited: candidate.fork.inheritedMessages,
+              })
+              branches.consumeFork(dshSessionId)
+            } else {
+              const created = await createBranchConversationDetailed(credentials, {
+                sourceConversationId: candidate.fork.sourceConversationId,
+                sourceMessageId,
+                modelItemKey: selectedOptions.modelKey ?? findDoubaoModel(parsed.model).id,
+                modeId: modeIdOf(selectedOptions),
+                botId: DEFAULT_BOT_ID,
+              })
+              // One attempt per fork: a rejected create retried on every later
+              // turn would keep forking the parent's thread for no benefit.
+              branches.consumeFork(dshSessionId)
+              if (created.ok && created.conversationId !== undefined) {
+                branch = { conversationId: created.conversationId, from: plan.from, delta: plan.delta }
+                trace('shim', 'branch created — child continues its own thread', {
+                  parent: candidate.fork.parentSessionId.slice(0, 10),
+                  sourceMessageId,
+                  branch: created.conversationId.slice(0, 10),
+                  inherited: plan.from,
+                  delta: plan.delta.length,
+                })
+              } else {
+                trace('shim', 'branch create failed — fresh conversation', {
+                  status: created.statusCode,
+                  error: created.error,
+                })
+              }
+            }
+          }
+        }
+      }
 
       // Refuse before spending quota when the account has no headroom.
-      const quota = await fetchQuota(options.resolveCredentials !== undefined ? { credentials } : {})
+      const quota = await fetchQuota({ credentials })
       if (quota.exhausted) {
         writeOpenAIError(res, 429, 'quota_exhausted',
           '豆包额度已用尽。请等待额度窗口重置，或在豆包客户端中查看额度状态。')
@@ -1230,12 +2036,150 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // server issued last time; anything uncertain starts a new conversation,
       // which is the previous behaviour and never worse.
       const sessionKey = sessionKeyOf(parsed.messages)
-      const known = sessions.get(sessionKey)
+      /**
+       * Is this request the RESULT of a tool the host just ran for a task?
+       *
+       * The cycle works like this: a task turn hands a `tool_call` to DSH as an
+       * ordinary `tool_calls` item and stops; DSH executes it and re-enters with
+       * a `role: "tool"` message; THIS block posts that result upstream out of
+       * band and runs the next leg. Without it the shim would try to start a new
+       * chat, and the suspended task would be orphaned.
+       */
+      const pending = pendingTasks.get(sessionKey)
+      trace('shim', 'request arrived', {
+        isTaskTurn,
+        hasPending: pending !== undefined,
+        pendingTool: pending?.toolName,
+        messages: (parsed.messages ?? []).length,
+        stream: parsed.stream === true,
+        // Ground truth for "why did X not map": the tools DSH actually sent on
+        // THIS request, count plus the shell/photo names the dispatcher needs.
+        tools: (parsed.tools ?? []).length,
+        toolHasPwsh: (parsed.tools ?? []).some((tool) => tool?.function?.name === 'pwsh'),
+        toolHasRead: (parsed.tools ?? []).some((tool) => tool?.function?.name === 'read'),
+      })
+      /**
+       * A STALE PENDING MUST NOT HIJACK A NEW USER TURN.
+       *
+       * The resume path triggers when the transcript's last REAL message is a
+       * tool result. A finished task leaves its `role:"tool"` messages in the
+       * transcript forever, so the next user message arrived with
+       * `hasPending: true` + an old tool message still last-but-one, resumed the
+       * DEAD conversation, and the host saw the previous task's answer again
+       * while the new task never reached Doubao.
+       *
+       * The Harness appends injected `user` context (runtime-context,
+       * time-context, skill-catalog) to EVERY request — including tool-result
+       * continuations — so the RAW last message is `user` in both cases and an
+       * earlier version of this check dropped a LIVE pending mid-task (observed:
+       * a suspended Glob lost its parked stream and a fresh conversation was
+       * opened). Walk back over injected blocks and judge the last REAL
+       * message: `tool` → continuation; `user` → new turn, drop the pending.
+       */
+      const messages = parsed.messages ?? []
+      const lastReal = (() => {
+        for (let i = messages.length - 1; i >= 0; i -= 1) {
+          const message = messages[i]
+          if (isInjectedUserMessage(message)) continue
+          return message
+        }
+        return undefined
+      })()
+      const isFreshUserTurn = lastReal?.role === 'user'
+      // A summarization call shares the work session's key but has nothing to do
+      // with a suspended tool — never let it resume or clear a live pending.
+      if (isCompactionCall) {
+        trace('shim', 'compaction summarization — pending untouched', { hasPending: pending !== undefined })
+      }
+      if (pending !== undefined && isFreshUserTurn && !isCompactionCall) {
+        trace('shim', 'stale pending dropped — new user turn', { pendingTool: pending.toolName, parkedAt: pending.at })
+        pendingTasks.clear(sessionKey)
+      }
+      const livePending = isCompactionCall || isFreshUserTurn ? undefined : pendingTasks.get(sessionKey)
+      const toolResultMessage = livePending === undefined
+        ? undefined
+        : [...messages].reverse().find((message) => message?.role === 'tool')
+      let resumedTask = false
+      if (livePending !== undefined && toolResultMessage !== undefined) {
+        const text = flattenContent(toolResultMessage.content)
+        /**
+         * REPORT THE NAME THE SERVER ISSUED — never the host's spelling.
+         *
+         * A task's `tool_call` arrives with Doubao's own tool name (`Read`,
+         * `Bash`), which `taskToolCallToDshCall` maps onto whatever the DSH profile
+         * declares (`read`, `bash`, …). The `role: "tool"` message coming back
+         * carries the HOST's name, and it may be absent entirely. Echoing that
+         * upstream makes the result answer a tool the agent never called: the
+         * dispatch stays open, the client shows 「工具调用不通」, and the answer
+         * describes a failure that never happened.
+         *
+         * `pending.toolName` is the captured server name, so it is the one to send.
+         */
+        const reported = await submitTaskToolResult(
+          credentials,
+          {
+            uniqueKey: livePending.uniqueKey,
+            // The seq the TOOL was dispatched on. Not `nextSeq - 1`: bookkeeping
+            // `cmd_call`s are interleaved with tool dispatches, so the two diverge
+            // and the wrong id is answered 710010702.
+            msgSeq: livePending.toolSeq,
+            sandboxId: livePending.sandboxId,
+            toolCallId: livePending.toolCallId,
+            toolName: livePending.toolName,
+            text,
+            isError: false,
+          },
+        )
+        trace('shim', 'tool result posted', { ok: reported.ok, detail: reported.detail, toolName: livePending.toolName, msgSeq: livePending.toolSeq, textLen: text.length })
+        if (!reported.ok) {
+          /**
+           * FAIL THE TURN — do NOT start a fresh one.
+           *
+           * Dropping the entry and falling through opened a NEW task while the
+           * old one was still alive upstream, and the server redispatched the same
+           * tool into that new turn: the observed loop of eight identical `write`
+           * calls. Surfacing the error stops it and tells the user what happened.
+           */
+          pendingTasks.clear(sessionKey)
+          writeOpenAIError(res, 502, 'TASK_TOOL_RESULT_REJECTED',
+            `豆包拒绝了工具执行结果，任务已中止：${reported.detail}`)
+          return
+        }
+        resumedTask = true
+      }
+      /**
+       * A compaction-summarization call must NEVER read or write conversation
+       * continuity. Reading would append the summarize thread to the work
+       * thread; writing would replace the work thread's id with the summary's —
+       * both produce the "new session + pasted context" symptom downstream.
+       */
+      /**
+       * The key this session's continuity is stored under.
+       *
+       * The DSH session id when the host provides one, the transcript opening
+       * otherwise. WHY: a FORK's child shares its parent's opening message, so a
+       * transcript-keyed store cannot hold both threads — one would overwrite
+       * the other, and the parent's next turn would land in the child's
+       * conversation (or vice versa). The session id is the only identifier that
+       * differs by construction.
+       *
+       * The legacy transcript key is still READ as a fallback (once) so an
+       * existing long-lived thread is not restarted by the upgrade; the next
+       * successful turn writes the session-id key.
+       */
+      const continuityKey = dshSessionId !== undefined ? `sid:${dshSessionId}` : sessionKey
+      /**
+       * A branch's first turn must NOT read the parent's stored thread: the
+       * whole point is that this session now owns a different conversation.
+       */
+      const known = isCompactionCall || branch !== undefined
+        ? undefined
+        : (sessions.get(continuityKey) ?? sessions.get(sessionKey))
       // Image turns run standalone under `imageGen`; reusing a prior text or task
       // conversationId carries old mode/refusal context and causes text replies.
       // The browser relay opens a fresh official conversation per turn, so it
       // always needs the full transcript rather than a server-side delta.
-      const continuing = !browserRelayEnabled() && !imageModel && isContinuation(parsed.messages, known)
+      const continuing = !isCompactionCall && !browserRelayEnabled() && !imageModel && isContinuation(parsed.messages, known)
       /**
        * What to send.
        *
@@ -1248,11 +2192,48 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // A transcript that grew by only an assistant message leaves nothing to
       // send; fall back to the full prompt rather than 400-ing the request.
       const useDelta = delta.length > 0
-      const isContinuationTurn = continuing && useDelta
-      const outgoing = useDelta ? delta : (parsed.messages ?? [])
+      /**
+       * TASK TURNS REUSE THE CONVERSATION ON KEY MATCH ALONE.
+       *
+       * The chat path requires the transcript to be strictly longer than the
+       * remembered count — a guard against re-runs. That guard misfires after a
+       * host restart: DSH rebuilds the transcript and its length can come back
+       * SHORTER than the stored count (observed 64 vs 69), so the task opened a
+       * brand-new conversation instead of the thread it was using.
+       *
+       * A task turn sends only the user's sentence (the transcript is not the
+       * payload), so the delta bookkeeping does not apply. What matters is: the
+       * session key matched (same opening message) and a conversation id is
+       * stored — that IS the same thread.
+       */
+      const taskContinuing = !isCompactionCall && isTaskTurn && known !== undefined && known.conversationId !== ''
+      /**
+       * A branch is a continuation — of the NEW thread, by exactly the messages
+       * this turn adds. `known` is undefined here on purpose, so the ordinary
+       * guards below cannot select the parent's conversation.
+       */
+      const isContinuationTurn = branch !== undefined || (continuing && useDelta) || taskContinuing
+      const outgoing = branch !== undefined
+        ? branch.delta
+        : useDelta ? delta : (parsed.messages ?? [])
       // The tool contract is appended to the prompt, so it has to be known before
       // the transcript is fitted under the byte ceiling.
-      const emulate = !imageModel && emulationOn() && (parsed.tools?.length ?? 0) > 0
+      //
+      // A 「工作任务」 TURN MUST NEVER GET THIS CONTRACT.
+      //
+      // `buildToolContract` exists because the plain chat endpoint ignores an
+      // OpenAI `tools` array, so the tools are described in prose and the answer
+      // comes back as a ```doubao-tool fence that `parseToolCalls` reads. A task
+      // turn is the OPPOSITE protocol: the server runs its own agent loop and
+      // sends real `tool_call` frames down `tool_local`, which this plugin now
+      // executes and reports (`doubao-task-tools.ts`).
+      //
+      // Appending the fence contract to a task turn made the agent answer in
+      // PROSE — a fake tool call in the message body — instead of asking the
+      // server to dispatch a tool. The visible symptom was exactly the reported
+      // one: every tool round trip showed up as a chat message in the Doubao
+      // conversation, and `upload_tool_call_result` was never called.
+      const emulate = !imageModel && !isTaskTurn && emulationOn() && (parsed.tools?.length ?? 0) > 0
       const emulatedContractText = emulate ? buildToolContract(parsed.tools ?? []) : ''
       // Hard backstop: compaction reasons in tokens against the declared window,
       // but Doubao rejects on request BYTES — and the contract is invisible to
@@ -1273,6 +2254,31 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       const promptBody = imageModel
         ? buildImagePrompt(parsed.messages ?? [], fitted.messages)
         : buildPrompt(fitted.messages)
+      /**
+       * A 「工作任务」 SENDS THE USER'S OWN WORDS — nothing else.
+       *
+       * WHY THIS IS SEPARATE FROM `buildPrompt`. The chat path must flatten the
+       * whole transcript into one `text_block`, because Doubao's chat endpoint
+       * takes a single user message and has nowhere else to put history. A TASK
+       * turn is the opposite: it has a structured envelope for everything that is
+       * not the user's sentence —
+       *
+       *   general_task_param.task_input_json  → agents_md, project_context,
+       *                                          localConnectors, home_dir
+       *   client_option.agent_workspace       → skills, workspace roots
+       *   client_option.shared_folder_path    → the folders it may read
+       *
+       * Verified against the real client (capture 2026-11-25): `messages` is ONE
+       * entry whose `text_block.text` is exactly the 13 characters the user typed
+       * — 「看下当前工作路径和电脑配置」. No preamble, no skill catalogue, no tool
+       * list. Flattening the transcript into it made the task agent treat DSH's
+       * own system prompt and history as something the user had said, which is
+       * both wrong and visible in the Doubao client's message box.
+       */
+      const taskUserText = isTaskTurn
+        ? (buildImagePrompt(parsed.messages ?? [], fitted.messages) || promptBody)
+        : promptBody
+      const effectivePromptBody = isTaskTurn ? taskUserText : promptBody
       if (!promptBody) {
         writeOpenAIError(res, 400, 'invalid_request', 'no usable message content')
         return
@@ -1284,8 +2290,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        * to image-generation prompts, or Doubao replies in text instead of drawing.
        */
       const prompt = emulate
-        ? `${promptBody}${emulatedContractText}`
-        : promptBody
+        ? `${effectivePromptBody}${emulatedContractText}`
+        : effectivePromptBody
       // Diagnosis for "why did it answer something unrelated": the prompt is the
       // only thing we control, so being able to see exactly what went upstream is
       // the difference between debugging and guessing.
@@ -1308,11 +2314,73 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       //
       // Both chat paths share this: an abort reaches the upstream socket, and
       // a stream that stops sending is given up on instead of held forever.
-      const { signal, onActivity, clientGone } = createRequestLifecycle(res)
+      const { signal, onActivity, clientGone } = createRequestLifecycle(res, {
+        /**
+         * The socket closed while a task was suspended: the user stopped it.
+         *
+         * Interrupt the SERVER from the PENDING record, not from this
+         * request: a stopped task turn has already returned its tool_calls,
+         * so this call holds no live reply handle. The suspended entry does.
+         */
+        onCancel: () => {
+          /**
+           * The reply handle can come from either place:
+           *
+           *   - the SUSPENDED task, when the stop lands between legs, or
+           *   - the LIVE map, when it lands during the first leg — before the
+           *     task has parked, which is the common case because a turn spends
+           *     ~800 ms starting up and polling before it dispatches a tool.
+           *
+           * Reading only the pending entry missed every early stop.
+           */
+          trace('shim', 'CANCEL-PROBE', {
+            hasPending: pendingTasks.get(sessionKey) !== undefined,
+            hasLive: liveReplies.has(sessionKey ?? ''),
+            writableEnded: res.writableEnded,
+            destroyed: res.destroyed,
+            socketDestroyed: res.socket?.destroyed === true,
+          })
+          const key = sessionKey ?? ''
+          const suspended = pendingTasks.get(sessionKey) ?? liveReplies.get(key)
+          if (suspended === undefined) return
+          if (suspended.replyMessageId === '' || suspended.conversationId === '') return
+          trace('shim', 'cancel on socket close — breaking server reply', {
+            conv: suspended.conversationId.slice(0, 10),
+            reply: suspended.replyMessageId.slice(0, 12),
+          })
+          /**
+           * The pending entry is NOT cleared here.
+           *
+           * Clearing it made the next request arrive with `hasPending:
+           * false`, so the shim opened a BRAND-NEW Doubao conversation
+           * (`conversationId: "(new)"`) instead of continuing the stopped
+           * one — measured 2026-12-03: after every stop, a fresh task with
+           * a new reply id, which is why Doubao looked like it "kept
+           * working" after the break. Keeping the entry lets the resume
+           * path reuse the same thread.
+           */
+          void breakStreamMessage(credentials, {
+            conversationId: suspended.conversationId,
+            replyMessageId: suspended.replyMessageId,
+          }).then((ok) => {
+            trace('shim', 'socket-close break result', { ok })
+          })
+        },
+      })
 
       const upstreamOptions = {
         ...selectedOptions,
-        ...(options.resolveCredentials !== undefined ? { credentials } : {}),
+        credentials,
+        /**
+         * The DSH session's real cwd — the workspace a task turn declares.
+         *
+         * `taskWorkspaceOf` prefers this over `process.cwd()` (the Host's
+         * start-up directory, which is the PROFILE folder under the Desktop
+         * shell) and over the `DSH_DOUBAO_WORKSPACE` override. When the
+         * transcript carries no `Current working directory:` line the field is
+         * absent and the old fallback order applies unchanged.
+         */
+        ...sessionCwd === undefined ? {} : { workspace: sessionCwd },
         // Cancellation has to reach the socket, not just our side: without it
         // the upstream turn keeps running to completion after everyone left.
         signal,
@@ -1321,12 +2389,89 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         // this request DECLARED. Without this the bridge sees an empty list and
         // every task-mode file operation has to be refused.
         ...parsed.tools === undefined ? {} : { declaredTools: parsed.tools },
-        ...isContinuationTurn ? { conversationId: known.conversationId, continueConversation: true } : {},
+        ...branch !== undefined
+          ? {
+              conversationId: branch.conversationId,
+              continueConversation: true,
+              // A fork child must stay on the Node path: browser relay opens a
+              // fresh chat page and would silently ignore this conversation id.
+              forceNode: true,
+            }
+          : isContinuationTurn && known !== undefined
+            ? { conversationId: known.conversationId, continueConversation: true }
+            : {},
+        /**
+         * Continue a suspended task, or start one.
+         *
+         * Present whenever this request either (a) just posted a tool result for
+         * a pending task, or (b) is a task turn that has no entry yet. In both
+         * cases `runTaskTurn` runs ONE leg of the cycle and returns either the
+         * next tools for DSH or the final answer.
+         */
+        ...isTaskTurn
+          ? {
+              // `livePending` (not the raw map entry): a fresh user turn must not
+              // resume a finished task's conversation — that hijack returned the
+              // PREVIOUS task's answer and never sent the new one upstream.
+              taskState: livePending !== undefined && resumedTask
+                ? {
+                    uniqueKey: livePending.uniqueKey,
+                    startSeq: livePending.nextSeq,
+                    resume: true,
+                    // REATTACH to the turn that is already running. Its stream still
+                    // holds the answer that is being written; opening a new turn
+                    // instead redispatched tools and lost the text.
+                    ...(livePending.stream !== undefined ? { parkedStream: livePending.stream } : {}),
+                    ...(livePending.streamText !== '' ? { parkedText: livePending.streamText } : {}),
+                    ...(livePending.streamState !== undefined ? { parkedState: livePending.streamState } : {}),
+                    emittedTextLen: livePending.emittedTextLen,
+                    replyMessageId: livePending.replyMessageId,
+                    ...(livePending.conversationId !== '' ? { conversationId: livePending.conversationId } : {}),
+                  }
+                : { uniqueKey: '', startSeq: 0 },
+              // The store key rides along because the code that PARKS a finished
+              // task leg lives in a helper that cannot see `sessionKey`.
+              ...(sessionKey === undefined ? {} : { taskSessionKey: sessionKey }),
+            }
+          : {},
+        /**
+         * Record the reply handle the moment the stream reveals it, so a
+         * stop that lands before this turn returns can still interrupt the
+         * server.
+         */
+        onReplyId: (replyId: string) => {
+          const key = sessionKey ?? ''
+          if (key === '' || replyId === '') return
+          liveReplies.set(key, { conversationId: known?.conversationId ?? '', replyMessageId: replyId })
+        },
       }
       /** Record the thread id the server handed back, for the next turn. */
-      const remember = (conversationId: string | undefined): void => {
+      const remember = (
+        conversationId: string | undefined,
+        result?: { messageId?: string | undefined; replyMessageId?: string | undefined },
+      ): void => {
+        // A summarization call runs on the SAME session key as the work chat.
+        // Recording its thread id would hijack the next work turn onto the
+        // summary thread — the exact "new session / pasted context" symptom.
+        if (isCompactionCall) return
+        // The account can only be chosen at conversation creation. Once a real
+        // turn succeeds on this session, lock its binding so the UI stops
+        // offering a switch (the upstream thread now belongs to that account).
+        if (dshSessionId !== undefined && sessionAccount(dshSessionId) !== undefined) {
+          lockSessionAccount(dshSessionId)
+        }
         if (!imageModel && conversationId !== undefined) {
-          sessions.remember(sessionKey, conversationId, (parsed.messages?.length ?? 0) + 1)
+          sessions.remember(continuityKey, conversationId, (parsed.messages?.length ?? 0) + 1)
+          /**
+           * The branch registry needs the SAME handles the server assigned:
+           * `question_id` names the user's message and `chat_id` the reply, and
+           * a later fork of THIS session must point `source_message_id` at one
+           * of them. Recorded per turn, bounded by `BRANCH_TURN_HISTORY`.
+           */
+          branches.rememberTurn(dshSessionId, conversationId, (parsed.messages?.length ?? 0) + 1, {
+            userMessageId: result?.messageId,
+            replyMessageId: result?.replyMessageId,
+          })
         }
       }
       // Diagnosis without a debugger: which path this turn took, how much text
@@ -1336,15 +2481,23 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           `[plan] continuation=${isContinuationTurn} ` +
           `messages=${parsed.messages?.length ?? 0} ` +
           `sending=${outgoing.length} chars=${prompt.length} ` +
-          `conversation=${isContinuationTurn ? known.conversationId : '(new)'}\n`,
+          `conversation=${isContinuationTurn ? known?.conversationId ?? '(unknown)' : '(new)'}\n`,
         )
       }
 
       // What we actually sent upstream: the inbound id run through the
       // catalog, so an unknown id degrades to the default instead of being
-      // echoed back as if it had been honoured.
-      const sent = findDoubaoModel(parsed.model)
-      const cachedPrefixMessages = isContinuationTurn && known !== undefined ? known.messageCount : 0
+      // echoed back as if it had been honoured. The provider prefix is stripped
+      // first — `findDoubaoModel('doubao/5')` would otherwise treat `doubao/5` as
+      // a freshly discovered model key and forward it upstream verbatim.
+      const sent = findDoubaoModel(
+        parsed.model === undefined
+          ? undefined
+          : (parsed.model.includes('/') ? parsed.model.slice(parsed.model.lastIndexOf('/') + 1) : parsed.model),
+      )
+      const cachedPrefixMessages = branch !== undefined
+        ? branch.from
+        : isContinuationTurn && known !== undefined ? known.messageCount : 0
 
       if (parsed.stream === false) {
         const chatStartedAt = Date.now()
@@ -1361,18 +2514,62 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           throw overflowIfOversized(error, prompt)
         }
         const completedAt = Date.now()
-        remember(result.conversationId)
-        // Same contract as the streaming path: the fence is parsed out of the
-        // visible text and becomes tool_calls, never prose the user must read.
-        const emulated = emulate
+        remember(result.conversationId, result)
+        /**
+         * Same contract as the streaming path — including TASK turns.
+         *
+         * `emulate` governs the PROMPT-LEVEL fallback only (a ```doubao-tool fence
+         * the model is asked to write). A 「工作任务」 turn's tools come from the
+         * server as real `tool_call` frames, already converted to DSH calls, so
+         * gating them on `emulate` dropped exactly what the task path produced and
+         * the host saw an empty answer.
+         */
+        const serverCalls = result.toolCalls ?? []
+        const emulated = emulate || serverCalls.length > 0
           ? (() => {
-              const parsedCalls = parseToolCalls(result.text, parsed.tools ?? [])
-              // Task-mode turns deliver their calls through the tool_local
-              // responder, not a fence; both are DSH calls and both must reach
-              // the harness or the turn reports work it never did.
-              return { calls: [...parsedCalls.calls, ...(result.toolCalls ?? [])], text: parsedCalls.text }
+              const parsedCalls = emulate
+                ? parseToolCalls(result.text, parsed.tools ?? [])
+                : { calls: [] as EmulatedToolCall[], text: result.text, rejectedCalls: false }
+              return { calls: [...parsedCalls.calls, ...serverCalls], text: parsedCalls.text }
             })()
-          : { calls: [], text: result.text }
+          : { calls: [] as EmulatedToolCall[], text: result.text }
+        const nonStreamTaskState = upstreamOptions.taskState
+        // Same rule as the streaming path: park the key the turn ACTUALLY used,
+        // which is the one `runTaskTurn` returned for a fresh turn.
+        const nonStreamKey = result.uniqueKey ?? nonStreamTaskState?.uniqueKey ?? ''
+        if (serverCalls.length > 0 && nonStreamTaskState !== undefined && nonStreamKey !== '') {
+          const parkKey = (upstreamOptions as { taskSessionKey?: string | undefined }).taskSessionKey
+          trace('shim', 'task suspended (non-stream) — tool handed to DSH', { parkKey, uniqueKey: nonStreamKey, toolCallId: serverCalls[0]!.id, sandboxId: result.sandboxId })
+          pendingTasks.set(parkKey, {
+            uniqueKey: nonStreamKey,
+            conversationId: result.conversationId ?? '',
+            accountId: credentials.accountId,
+            nextSeq: result.nextSeq ?? 1,
+            toolSeq: result.toolSeq ?? 0,
+            // The sandbox the runtime declared. Parking `''` made every result
+            // arrive for a sandbox the server could not resolve, and the task
+            // agent reported the tool as failed even though the host ran it.
+            sandboxId: result.sandboxId ?? '',
+            toolCallId: serverCalls[0]!.id,
+            toolName: result.serverToolName ?? serverCalls[0]!.name,
+            workspace: taskWorkspaceOf(upstreamOptions),
+            streamLastId: 0,
+            streamText: result.parkedText ?? '',
+            emittedTextLen: result.emittedTextLen ?? (result.parkedText?.length ?? 0),
+            // Carried across legs so a cancellation can interrupt the SERVER.
+            replyMessageId: result.replyMessageId ?? livePending?.replyMessageId ?? '',
+            stream: result.parkedStream,
+            streamState: result.parkedState,
+            awaitingToolResult: true,
+            at: Date.now(),
+          })
+          /**
+           *
+           */
+        }
+        if (process.env.DSH_DOUBAO_TRACE_TASK === '1') {
+          process.stderr.write('[final] textLen=' + emulated.text.length + ' calls=' + emulated.calls.length + ' taskState=' + String(upstreamOptions.taskState !== undefined) + '\n')
+        }
         const content = [
           emulated.text,
           result.images.length > 0 ? await imageMarkdownLocal(result.images) : '',
@@ -1441,7 +2638,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
 
       await streamCompletion(
         res, prompt, parsed, upstreamOptions, remember,
-        () => sessions.forget(sessionKey),
+        () => sessions.forget(continuityKey),
         emulate,
         { signal, onActivity, clientGone },
         {
@@ -1450,6 +2647,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           isContinuationTurn,
           cachedPrefixMessages,
           emulatedContractText,
+          isTaskTurn,
+          // Reply handle carried from the suspended task, so a cancellation
+          // on THIS leg can still interrupt the right server reply.
+          ...(livePending?.replyMessageId !== undefined && livePending.replyMessageId !== ''
+            ? { replyMessageId: livePending.replyMessageId, conversationId: livePending.conversationId }
+            : {}),
         },
       )
     } catch (error) {
@@ -1470,6 +2673,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     token: () => SHARED_SECRET,
     stats: () => statsTracker.snapshot(sessions.size),
     resetStats: () => { statsTracker.reset() },
+    branches: () => branches,
     async close() {
       await ready.catch(() => {})
       // `server.close()` only stops accepting; it waits for every live
@@ -1490,3 +2694,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     },
   }
 }
+
+
+
+
+
+
+
+
+

@@ -9,6 +9,10 @@
  * else's thread. The rules below are therefore deliberately conservative.
  */
 import { describe, expect, it } from 'vitest'
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 import {
   ConversationStore,
   SESSION_MAX_ENTRIES,
@@ -185,5 +189,67 @@ describe('ConversationStore', () => {
     expect(store.size).toBe(2)
     expect(store.get('a')).toBeUndefined()
     expect(store.get('c')?.conversationId).toBe('conv-c')
+  })
+})
+
+describe('ConversationStore persistence across a host restart', () => {
+  it('resumes a session from disk after the process restarts', async () => {
+    const dir = join(tmpdir(), `dsh-conv-test-${randomUUID()}`)
+    const path = join(dir, 'conversations.json')
+
+    // First process: remember a live session, then "die".
+    const first = new ConversationStore(60_000, 16, path)
+    first.remember('key-1', 'conv-42', 7)
+    expect(existsSync(path)).toBe(true)
+
+    // Second process: the same file must restore the mapping, or a restart
+    // silently starts brand-new conversations upstream.
+    const second = new ConversationStore(60_000, 16, path)
+    const restored = second.get('key-1')
+    expect(restored?.conversationId).toBe('conv-42')
+    expect(restored?.messageCount).toBe(7)
+
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('drops expired entries loaded from disk', () => {
+    const dir = join(tmpdir(), `dsh-conv-test-${randomUUID()}`)
+    const path = join(dir, 'conversations.json')
+    mkdirSync(dir, { recursive: true })
+    // An entry two hours old against a one-minute TTL: stale at load.
+    writeFileSync(path, JSON.stringify({
+      version: 1,
+      sessions: [{ key: 'k', conversationId: 'c', messageCount: 3, at: Date.now() - 2 * 60_000 }],
+    }))
+    const store = new ConversationStore(60_000, 16, path)
+    expect(store.get('k')).toBeUndefined()
+
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('forgets on disk when the entry is forgotten', () => {
+    const dir = join(tmpdir(), `dsh-conv-test-${randomUUID()}`)
+    const path = join(dir, 'conversations.json')
+    const store = new ConversationStore(60_000, 16, path)
+    store.remember('k', 'conv-x', 2)
+    store.forget('k')
+
+    const reloaded = new ConversationStore(60_000, 16, path)
+    expect(reloaded.get('k')).toBeUndefined()
+
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('survives a corrupt or missing file without throwing', () => {
+    const dir = join(tmpdir(), `dsh-conv-test-${randomUUID()}`)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'broken.json'), '{not json')
+    const store = new ConversationStore(60_000, 16, join(dir, 'broken.json'))
+    expect(store.get('anything')).toBeUndefined()
+    // And a fresh remember still works on top of it.
+    store.remember('k', 'conv-ok', 1)
+    expect(store.get('k')?.conversationId).toBe('conv-ok')
+
+    rmSync(dir, { recursive: true, force: true })
   })
 })

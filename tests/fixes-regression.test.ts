@@ -78,10 +78,40 @@ describe('DSH workspace tool routing', () => {
   it('forwards DSH tools into work-task mode instead of refusing the turn', async () => {
     const realFetch = globalThis.fetch
     let chatCalls = 0
+    /**
+     * A 「工作任务」 now speaks TWO channels: the chat stream carries text, and
+     * `tool_local/msg/ack` carries the work. This mock answers the stream with a
+     * short SSE body and the ack with a single `tool_call`, which is exactly the
+     * shape that makes the plugin hand a tool to DSH.
+     */
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.startsWith('http://127.0.0.1:')) return realFetch(input, init)
-      if (url.includes('/chat/completion')) chatCalls += 1
+      if (url.includes('tool_local/msg/ack')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            msgs: [{
+              body: {
+                tool_call: {
+                  id: 'server-tool-1',
+                  name: 'Read',
+                  input: JSON.stringify({ file_path: 'src/app.ts' }),
+                  agent_meta: { conversation_id: '999', sandbox_id: 'sb-1' },
+                },
+              },
+            }],
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.includes('/chat/completion')) {
+        chatCalls += 1
+        // Minimal SSE body: the plugin only needs the stream to exist.
+        return new Response('id: 0\nevent: SSE_HEARTBEAT\ndata: {}\n\n', {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      }
       return new Response(JSON.stringify({ data: {} }), { status: 200, headers: { 'content-type': 'application/json' } })
     }))
     const shim = createDoubaoShim({ resolveCredentials: () => credentials, toolEmulation: () => true })
@@ -93,15 +123,23 @@ describe('DSH workspace tool routing', () => {
       body: JSON.stringify({
         model: '5',
         stream: false,
-        tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }],
+        tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }],
         messages: [{ role: 'user', content: '读取 src/app.ts' }],
       }),
     })
-    // A 「工作任务」 turn is no longer refused: its local commands are bridged
-    // onto the tools this request declared, so the turn must reach upstream.
+    // A 「工作任务」 is no longer refused: its `tool_call` is forwarded as a DSH
+    // tool call, so the host — not this plugin — performs the work.
     expect(response.status).not.toBe(422)
     expect(chatCalls).toBe(1)
-  })
+    const body = await response.json() as {
+      choices: Array<{ finish_reason: string; message: { tool_calls?: Array<{ id: string; function: { name: string } }> } }>
+    }
+    const choice = body.choices[0]
+    expect(choice?.finish_reason).toBe('tool_calls')
+    expect(choice?.message.tool_calls?.[0]?.function.name).toBe('read')
+    // The SERVER's id must survive: it is what the result is posted against.
+    expect(choice?.message.tool_calls?.[0]?.id).toBe('server-tool-1')
+  }, 20_000)
 })
 
 describe('image generation regressions', () => {

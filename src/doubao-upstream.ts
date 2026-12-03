@@ -23,7 +23,10 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { hostname, homedir, tmpdir } from 'node:os'
 import { browserRelayChat, browserRelayEnabled } from './doubao-browser-relay.ts'
-import { dirname, isAbsolute, join, relative as relativeTo } from 'node:path'
+import { DOUBAO_SIGN_DEFAULTS, signUrl } from './doubao-abogus.ts'
+import { buildBranchCreateBody, type BranchCreateInput } from './doubao-branch.ts'
+import { readClientIdentity } from './doubao-client-identity.ts'
+import { basename, dirname, isAbsolute, join, relative as relativeTo } from 'node:path'
 import {
   findDoubaoUserDataDir,
   loadDoubaoCredentials,
@@ -35,7 +38,6 @@ import {
   CHAT_AGENT_MODE,
   TASK_AGENT_MODE,
   CREATION_BLOCK_TYPE,
-  DOUBAO_CONTEXT_WINDOW,
   DOUBAO_IMAGE_MODEL_ID,
   type DoubaoSkillName,
   findDoubaoModel,
@@ -44,11 +46,14 @@ import {
   isTaskModel,
   levelIdOf,
   needDeepThinkValue,
+  taskInputLimitFor,
   TASK_RUNTIME_LOCAL_PC,
   TASK_SANDBOX_AUTH_ALLOW_ALL,
 } from './doubao-catalog.ts'
 
-import { taskWorkspaceOperationsToDshCalls } from './doubao-tools.ts'
+import { debugToolMapping, taskToolCallToDshCall, taskWorkspaceOperationsToDshCalls } from './doubao-tools.ts'
+import type { TaskStreamState } from './doubao-task-session.ts'
+import { trace } from './doubao-trace.ts'
 import type { EmulatedToolCall, InboundTool } from './doubao-tools.ts'
 
 export const CHAT_ENDPOINT = 'https://www.doubao.com/chat/completion'
@@ -60,6 +65,26 @@ export const TOOL_LOCAL_UPLOAD_ENDPOINT =
   'https://www.doubao.com/alice/office/tool_local/upload_command_result'
 export const TOOL_LOCAL_COMPLETE_ENDPOINT =
   'https://www.doubao.com/alice/office/tool_local/msg/complete'
+/**
+ * Where a finished `tool_call` result goes.
+ *
+ * 「工作任务」 dispatches TWO different kinds of work down the same `msg/ack`
+ * poll, and they are reported to TWO different endpoints:
+ *
+ *   body.cmd_call  → `local.workspace.apply` (its own `.sessions/` bookkeeping)
+ *                  → {@link TOOL_LOCAL_UPLOAD_ENDPOINT}
+ *   body.tool_call → a REAL tool invocation (`Bash`, `Read`, …)
+ *                  → THIS endpoint
+ *
+ * Only the `cmd_call` half was implemented, which is why a task turn could
+ * initialize its workspace and then sit there: the actual `Bash` it asked for
+ * was never answered, and the desktop client — when it happened to be running —
+ * answered it instead. Verified against a client capture (2026-11-25): a task
+ * turn ran `cmd_call` seq 0-3, then `tool_call` seq 4 `Bash`, whose result went
+ * to this endpoint as `{sandbox_id, device_id, tool_result{id,name,content}}`.
+ */
+export const TOOL_LOCAL_UPLOAD_TOOL_CALL_ENDPOINT =
+  'https://www.doubao.com/alice/office/tool_local/upload_tool_call_result'
 export const ACTION_BAR_BRIEF_LIST_ENDPOINT =
   'https://www.doubao.com/alice/slot/action_bar_v3/brief_list'
 
@@ -73,6 +98,38 @@ export const ACTION_BAR_BRIEF_LIST_ENDPOINT =
 export const DOUBAO_VERSION = '2.31.4'
 export const RUNTIME_VERSION = '3.39.0'
 const CHROMIUM_VERSION = '147.0.7727.149'
+
+/**
+ * 「工作任务」请求所用的桌面客户端 UA / Referer。
+ *
+ * 来自抓包实证（docs/豆包工作抓包_解析结果/120_POST_...chat_completion...），
+ * 与桌面身份（aid=582478 / device_id=1722282465577163）是同一套指纹。
+ *
+ * 为什么单独定义而不复用浏览器指纹：登录是浏览器扫码，指纹文件里存的是
+ * `Chrome/158` 无后缀的网页 UA；而 task 请求讲的是桌面客户端语言。两套身份
+ * 混搭（桌面 query + 网页 UA）虽然实测也能通，但会在风控层留下不一致的
+ * 指纹。用抓包的真实桌面 UA 让 UA / Referer / sec-ch-ua 与 query 完全一致，
+ * 是最不容易触发 710022004 的组合。已用同一份 body 实测通过（code=none）。
+ */
+const DEFAULT_TASK_DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.37.16'
+
+/**
+ * 用户可配置的桌面 UA override。
+ *
+ * 由插件 apply() 从设置 `taskDesktopUa` 装入（见 doubao-config.ts）。留空时
+ * 回落到抓包实证的默认值。用 getter 而不是常量快照，是为了让设置改动
+ * 立即生效，不必重启宿主。
+ */
+let taskDesktopUaOverride: string | undefined
+export function setTaskDesktopUaOverride(value: string | undefined): void {
+  taskDesktopUaOverride = value
+}
+function taskDesktopUa(): string {
+  return taskDesktopUaOverride ?? DEFAULT_TASK_DESKTOP_UA
+}
+
+const TASK_DESKTOP_REFERER = 'https://www.doubao.com/'
+const TASK_DESKTOP_SEC_CH_UA = '"Chromium";v="147", "Not.A/Brand";v="8"'
 
 /**
  * Frozen, non-secret client identity.
@@ -138,8 +195,89 @@ function browserFingerprint(): DoubaoBrowserFingerprint | null {
   return cachedBrowserFingerprint
 }
 
+/**
+ * The identity a request presents for one query/body field.
+ *
+ * ORDER OF TRUTH, highest first:
+ *
+ *  1. the installed DESKTOP CLIENT's own `device_id` / `device_name`, read from
+ *     its profile (`doubao-client-identity.ts`). This is the machine the server
+ *     has on record, so it is the only value that can make a
+ *     「工作任务 · 本地电脑」 dispatch actually happen — the previous behaviour,
+ *     a frozen `device_id` copied from another machine, is why the server
+ *     answered 「请前往 <device_name> 电脑上继续对话」 instead of dispatching;
+ *  2. the captured WEB identity (`doubao-browser-fingerprint.json`), for a
+ *     machine where no desktop app is installed but the browser is signed in;
+ *  3. the frozen {@link CLIENT_PARAMS} constants, unchanged last resort.
+ *
+ * The frozen constants stay as they are on purpose: a machine with neither the
+ * client nor a captured fingerprint must behave exactly as it did before, and
+ * rewriting them would only move the mismatch somewhere else.
+ *
+ * NOT A CREDENTIAL. Every field here is public install identity — it rides in
+ * the query string of the app's own requests.
+ */
 function clientParam(name: keyof typeof CLIENT_PARAMS): string {
+  const client = readClientIdentity()
+  if (client !== undefined) {
+    switch (name) {
+      // `tea_uuid` and `web_id` are the same install id as `device_id` in the
+      // app's own requests (capture: all three are 1722282465577163 /
+      // 7626407124897416704 for one install), so they follow it rather than
+      // keeping a value that belongs to a different machine.
+      case 'device_id':
+      case 'tea_uuid':
+        if (client.deviceId !== undefined) return client.deviceId
+        break
+      case 'fp':
+        if (client.deviceId !== undefined) return `verify_${client.deviceId}`
+        break
+      case 'web_id':
+        if (client.webId !== undefined) return client.webId
+        if (client.deviceId !== undefined) return client.deviceId
+        break
+      case 'pc_version':
+        if (client.appVersion !== undefined) return client.appVersion
+        break
+      /**
+       * THE DESKTOP APP'S OWN `aid`.
+       *
+       * This is the field that silently broke every `tool_local` poll. The task
+       * runtime's message id is `<unique_key>:<device_id>:<aid>:message:<seq>`,
+       * and the `aid` in it is the DESKTOP app's — even on a request whose query
+       * was signed with the captured browser identity. Reading the browser's
+       * `aid` (497858) here produced ids the server had never created, so every
+       * `msg/ack` answered 710010702 and the turn hung with the client closed.
+       * The client is installed, so its own `aid` is the correct one.
+       */
+      case 'aid':
+      case 'real_aid':
+        return CLIENT_PARAMS.aid
+      default:
+        break
+    }
+  }
   return browserFingerprint()?.query?.[name] ?? CLIENT_PARAMS[name]
+}
+
+/**
+ * Whether this machine can host a 「工作任务 · 本地电脑」 at all.
+ *
+ * The task runtime is registered by the desktop client against its own
+ * `device_id`/`device_name`; without those the server refuses the task at
+ * admission time (measured 2026-11-26: HTTP 200, then
+ * 「请前往 <device_name> 电脑上继续对话」 with no `tool_local` command ever
+ * dispatched). Callers use this to say so up front instead of letting the user
+ * wait for a turn that cannot succeed.
+ */
+export function localTaskRuntimeAvailable(): boolean {
+  const client = readClientIdentity()
+  return client?.deviceId !== undefined
+}
+
+/** The `device_name` the task runtime registers under, when known. */
+export function registeredDeviceName(): string | undefined {
+  return readClientIdentity()?.deviceName
 }
 
 /** The default Doubao assistant; content routing means the model is chosen server-side. */
@@ -179,10 +317,42 @@ export function buildQueryUrl(
   endpoint: string,
   msToken?: string,
   fingerprint: DoubaoBrowserFingerprint | null = browserFingerprint(),
+  preferDesktopIdentity = false,
 ): string {
-  // A browser profile supplies the complete non-secret query shape. Do not merge
-  // desktop-only fields into it: aid/web_id/fp/platform must stay one identity.
-  const base = fingerprint?.query ?? CLIENT_PARAMS
+  // TWO DISJOINT SHAPES, NEVER A MERGE.
+  //
+  // A captured browser profile supplies the COMPLETE web identity, and a web
+  // request must not carry desktop-only fields (`runtime_version`,
+  // `chromium_version`, `channel`, `client_platform`) — the captured chat
+  // request has none of them, and adding them back makes the query describe a
+  // client that did not send it. So the old either/or rule stays for chat.
+  //
+  // A task turn is the one case that needs the DESKTOP shape: the server checks
+  // that the machine's runtime is registered before dispatching any `tool_local`
+  // command, so the query must name the desktop app's `aid`/`device_id` — see
+  // the measured failure in `doubao-client-identity.ts`. There the browser
+  // fingerprint is ignored entirely, and the client's own ids are substituted
+  // into the desktop shape.
+  const desktop = preferDesktopIdentity ? readClientIdentity() : undefined
+  let base: Record<string, string>
+  if (preferDesktopIdentity) {
+    base = { ...CLIENT_PARAMS }
+    if (desktop?.deviceId !== undefined) {
+      base.device_id = desktop.deviceId
+      base.tea_uuid = desktop.deviceId
+      base.fp = `verify_${desktop.deviceId}`
+      // `web_id` on a task request is the desktop app's own id; deriving it from
+      // the device id is what the app does when it has no separate value.
+      base.web_id = desktop.webId ?? desktop.deviceId
+    }
+    if (desktop?.webId !== undefined) base.web_id = desktop.webId
+    if (desktop?.appVersion !== undefined) {
+      base.pc_version = desktop.appVersion
+      base.doubao_pc_version = desktop.appVersion
+    }
+  } else {
+    base = { ...(fingerprint?.query ?? CLIENT_PARAMS) }
+  }
   const params = new URLSearchParams({ ...base, web_tab_id: randomUUID() })
   if (msToken) params.set('msToken', msToken)
   return `${endpoint}?${params.toString()}`
@@ -233,10 +403,60 @@ export interface DoubaoImage {
 
 export interface DoubaoChatResult {
   text: string
+  /**
+   * The `unique_key` this turn was actually sent under.
+   *
+   * A fresh 「工作任务」 lets `buildChatBody` mint the key and adopts it, so this
+   * is the ONLY place a caller can learn it. Parking a tool handoff without it
+   * produces message ids the server cannot resolve
+   * (`:device:aid:message:0`), the result is rejected, and the resumed turn comes
+   * back empty.
+   */
+  uniqueKey?: string
+  /** `seq` a handed-over tool was dispatched on, for the result post. */
+  toolSeq?: number
+  /** Where polling resumes after the tool result is posted. */
+  nextSeq?: number
+  /** Live SSE reader to keep draining on the next leg (see `runTaskTurn`). */
+  parkedStream?: unknown
+  /** Answer text collected before the handoff. */
+  parkedText?: string
+  /**
+   * The `sandbox_id` the runtime declared for this turn.
+   *
+   * REQUIRED on every tool result: it is how the server matches the answer to the
+   * workspace it dispatched into. Parking `''` — as an earlier revision did — made
+   * every result arrive for a sandbox the server could not resolve, and the task
+   * agent reported the tool as failed (「读取失败」) even though the host had run it
+   * successfully.
+   */
+  sandboxId?: string
+  /** Model identifier reported by the server for this reply, if any. */
+  /**
+   * The tool name AS THE SERVER ISSUED IT (`Read`, `Bash`).
+   *
+   * Distinct from `toolCalls[0].name`, which is the mapped DSH name (`read`,
+   * `bash`). The result must be reported under the SERVER's spelling: a mismatch
+   * leaves the dispatch unanswered, and the task agent then reports that the tool
+   * 「调用不通」 even though the host ran it successfully.
+   */
+  serverToolName?: string
+  /**
+   * Shared accumulator for the task's one upstream stream.
+   *
+   * Carried on the result so the caller can park it: every later leg appends to
+   * THIS object, which is how text gathered before a tool handoff survives into
+   * the final answer.
+   */
+  parkedState?: TaskStreamState
+  /** Cumulative stream text already emitted to the host, for delta de-duplication. */
+  emittedTextLen?: number
   /** Model identifier reported by the server for this reply, if any. */
   model?: string
   conversationId?: string
   messageId?: string
+  /** The assistant reply id (`chat_id`), for break_stream_msg. */
+  replyMessageId?: string | undefined
   reasoningText?: string
   /** True when the server routed to a thinking-capable model. */
   thinking: boolean
@@ -318,8 +538,18 @@ export class DoubaoUpstreamError extends Error {
 /** Per-request knobs. Every field is optional and every default reproduces the
  *  desktop app's own behaviour, so an un-parameterised call is unchanged. */
 export interface ChatRequestOptions {
+  /** Called as soon as the assistant reply id is known. */
+  onReplyId?: (replyMessageId: string) => void
   /** Continue an existing conversation instead of opening a new one. */
   conversationId?: string
+  /**
+   * Force the Node HTTP path even when browser relay is enabled.
+   *
+   * A fork child MUST continue a specific server-side conversation; browser
+   * relay navigates to a fresh chat page each turn and cannot do that. The shim
+   * sets this for the first turn of a fork whose branch was created eagerly.
+   */
+  forceNode?: boolean
   /**
    * The `model_item_key` to request — one of {@link DOUBAO_MODELS}.
    *
@@ -393,6 +623,34 @@ export interface ChatRequestOptions {
   workspace?: string
   /** DSH functions declared on this request; never expanded to undeclared tools. */
   declaredTools?: readonly InboundTool[]
+  /**
+   * Per-machine tool availability, written into `task_input_json.project_context`
+   * so the task agent plans against reachable tools on its first try.
+   */
+  taskToolAvailability?: {
+    runnableTools?: readonly string[]
+    unavailableTools?: readonly string[]
+  }
+  /**
+   * The suspended 「工作任务」 this request continues, if any.
+   *
+   * Supplied by the shim from its `PendingTaskStore` when a request arrives
+   * carrying a `role: "tool"` result. Without it a task turn starts fresh; with
+   * it, one more leg of the cycle runs (`doubao-upstream.ts` → `runTaskTurn`).
+   */
+  taskState?: {
+    uniqueKey: string
+    startSeq: number
+    conversationId?: string | undefined
+  }
+  /**
+   * 跳过 `a_bogus` 签名，直接发不带签名的请求。
+   *
+   * 只用于诊断和对照实验：豆包会以 `710022004` 拒绝这类请求。生产路径
+   * 永远要签名，留这个开关是为了能在一个已知可用的会话上复现
+   * 「签名 vs 无签名」的差异，而不必改代码。
+   */
+  unsigned?: boolean
 }
 
 /* ------------------------------------------------------------------ *
@@ -407,6 +665,33 @@ export interface ChatRequestOptions {
  */
 const CLIENT_ENV_ID = randomUUID()
 
+/**
+ * Stable-per-process id that rides along as `sandbox_env_id`.
+ *
+ * WHAT IT IS. The sandbox ENVIRONMENT, as opposed to the sandbox INSTANCE.
+ * The captured client sends both:
+ *
+ *   sandbox_id      `deferred-sandbox-<uuid>` on the FIRST turn of a chat,
+ *                   then the RESOLVED `sandbox-<uuid>` on every later turn —
+ *                   so it identifies one concrete sandbox instance.
+ *   sandbox_env_id  a DIFFERENT uuid that stays the SAME across turns of the
+ *                   same chat, and across DIFFERENT chats on the same machine
+ *                   (capture `豆包工作抓包6` shows `c69f8c80-…` for both a
+ *                   Doubao chat folder and a DSH workspace folder).
+ *
+ * So `sandbox_env_id` identifies the ENVIRONMENT the sandbox belongs to, and
+ * `sandbox_id` identifies the instance inside it. The server uses the pair to
+ * resolve which sandbox a `tool_local` result belongs to.
+ *
+ * WHY WE SEND IT. The plugin's own capture (`豆包工作抓包4`/`5`, sid891) shows
+ * an older build sending `sandbox_env_id` WITHOUT `action`/`server_do_compare`
+ * — a shape the real client does not use. Matching the real client's shape
+ * (`action: 0`, `server_do_compare: true`, `folder_name`, `sandbox_env_id`)
+ * is the point of this change; the env id itself is a per-process constant
+ * here, because this plugin IS the sandbox runtime.
+ */
+const SANDBOX_ENV_ID = randomUUID()
+
 /** Whether a request asks for local-PC task mode. Default: OFF — see below. */
 export function taskModeEnabled(options: ChatRequestOptions): boolean {
   if (options.taskMode !== undefined) return options.taskMode
@@ -417,23 +702,49 @@ export function taskModeEnabled(options: ChatRequestOptions): boolean {
   return flag === undefined ? false : /^(1|true|on|yes)$/i.test(flag.trim())
 }
 
-/** The directory this machine declares to the task runtime. */
+/**
+ * The directory this machine declares to the task runtime.
+ *
+ * THE FALLBACK ORDER MATTERS. `process.cwd()` is LAST on purpose: under the
+ * Desktop shell the Host process is spawned with `cwd` set to the PROFILE
+ * directory, so `process.cwd()` is `~/.dsh/profiles/desktop` — the profile,
+ * not the user's project. A task turn that declared that as its workspace made
+ * Doubao answer "your workspace is ~/.dsh/profiles/desktop" while the session's
+ * actual cwd was somewhere else entirely.
+ *
+ * The real cwd arrives as {@link ChatRequestOptions.workspace}, filled in by
+ * the shim from the transcript's `Current working directory:` line.
+ * `DSH_DOUBAO_WORKSPACE` stays the TOP override: setting it is an explicit
+ * instruction, and an explicit instruction outranks an inferred value.
+ */
 export function taskWorkspaceOf(options: ChatRequestOptions): string {
-  return options.workspace ?? process.env.DSH_DOUBAO_WORKSPACE ?? process.cwd()
+  return process.env.DSH_DOUBAO_WORKSPACE ?? options.workspace ?? process.cwd()
 }
 
 /**
  * Build `ext.general_task_param` — the field that makes a turn a 工作任务.
  *
  * Transcribed field-for-field from a real 「工作任务 · 本地电脑」 request the
- * desktop client sent on 2026-09-15 (recovered from the app's own IndexedDB
- * message store), then reduced to what is portable:
+ * desktop client sent (recovered from the app's own IndexedDB message store,
+ * then re-captured from the live client on 2026-11-25 / 2026-11-26):
  *
- *   thread_local_message_id  the local message id being submitted
- *   client_option            the workspace and the sandbox/authorisation policy
- *   runtime_type             2 — Local_PC; the cloud VM would be 1
- *   agent_task_param         the same facts again, device-side
- *   agent_task_param_change  all false: nothing is being switched mid-thread
+ *   action                     0 — the client's own constant
+ *   thread_local_message_id    the local message id being submitted
+ *   client_option              the workspace and the sandbox/authorisation policy
+ *   runtime_type               2 — Local_PC; the cloud VM would be 1
+ *   agent_task_param           the same facts again, device-side
+ *   server_do_compare          true — the client asks the server to compare
+ *
+ * WHAT CHANGED AND WHY. An earlier build of this plugin sent a DIFFERENT
+ * shape: no `action`, no `server_do_compare`, no `folder_name`, no
+ * `sandbox_env_id`, plus an invented `agent_task_param_change` and an invented
+ * `need_modify_conversation`. The captured client sends none of those, so the
+ * extra keys were pure invention and the missing ones were real gaps. The
+ * envelope now matches the capture.
+ *
+ * `agent_task_param_change` was REMOVED rather than kept: the real client
+ * never sends it, and a key the server has never seen is a risk-control
+ * signal, not a compatibility aid.
  *
  * Paths are computed from THIS machine rather than copied, because the cloud
  * plans against them: a workspace that does not exist here would make the task
@@ -446,44 +757,227 @@ export function buildGeneralTaskParam(
   localMessageId: string,
   workspace: string,
   prompt?: string,
+  /** Per-machine tool availability, folded into `task_input_json.project_context`. */
+  availability?: { runnableTools?: readonly string[]; unavailableTools?: readonly string[] },
 ): Record<string, unknown> {
   const userData = findDoubaoUserDataDir()
   const agentWorkspace = userData === undefined
     ? join(tmpdir(), 'dsh-doubao-agent-workspace')
     : join(userData, 'Default', '.doubao', 'agent_mode', 'workspace')
+  /**
+   * `task_input_json` rides only on a TASK MODEL's turn.
+   *
+   * The captured client sends it for a task model; for an ordinary chat turn
+   * the envelope carries only `server_do_compare`. The `prompt` argument is
+   * therefore only meaningful for a task model — the call site passes
+   * `undefined` otherwise.
+   */
+  const taskInputJson = prompt === undefined
+    ? undefined
+    : JSON.stringify(buildTaskInputJson(prompt, {
+      ...availability,
+      workspace,
+    }))
   return {
+    /**
+     * `action: 0` — the client's own constant for a plain task turn.
+     *
+     * Present on every captured real-client request; its absence was one of
+     * the ways this envelope stopped matching the client's fingerprint.
+     */
+    action: 0,
     thread_local_message_id: [localMessageId],
     client_option: {
       shared_folder_path: [workspace, agentWorkspace],
       enable_sandbox: true,
       os: process.platform === 'win32' ? 'Windows' : process.platform,
       client_env_id: CLIENT_ENV_ID,
-      sandbox_id: `route-${randomUUID()}`,
+      /**
+       * `sandbox-` prefix, NOT `route-`.
+       *
+       * The captured desktop client (2026-11-26, capture 4) declares
+       * `sandbox-3fc0defc-…` here AND echoes the same id on every
+       * `upload_tool_call_result`. The earlier `route-` prefix was invented: the
+       * server could not resolve a sandbox by that id, and tool results posted
+       * against it were treated as having run in a sandbox that does not exist —
+       * matching the reported 「读取失败」 while the host side had succeeded.
+       */
+      sandbox_id: `sandbox-${randomUUID()}`,
       workspace,
       agent_workspace: {
         agent_workspace: agentWorkspace,
         local_skill_paths: [join(homedir(), 'Doubao', 'skills'), join(homedir(), '.agents', 'skills')],
       },
       sandbox_auth_type: TASK_SANDBOX_AUTH_ALLOW_ALL,
+      /**
+       * The sandbox ENVIRONMENT id — see {@link SANDBOX_ENV_ID}.
+       *
+       * The captured client pairs it with `sandbox_id`: the env id is stable
+       * for the environment, the sandbox id names the instance in it. This
+       * plugin is the runtime, so its process is the environment.
+       */
+      sandbox_env_id: SANDBOX_ENV_ID,
     },
     runtime_type: TASK_RUNTIME_LOCAL_PC,
-    need_modify_conversation: false,
     agent_task_param: {
       runtime_type: TASK_RUNTIME_LOCAL_PC,
-      device_name: hostname(),
+      // The name the client registered its local runtime under. Falling back to
+      // the hostname keeps the captured shape on a machine where the client has
+      // never opened 工作任务 (and so has no registration key to read).
+      device_name: registeredDeviceName() ?? hostname(),
+      /**
+       * The workspace's FOLDER NAME, not its path.
+       *
+       * The capture shows it as the LAST segment of the workspace
+       * (`"folder_name":"dsh-plugins"` for `…\dsh-plugins`), empty when the
+       * workspace has no folder of its own (`"folder_name":""` for the
+       * client's own `new-chat` directory).
+       */
+      folder_name: basename(workspace),
       workspace,
       local_device_id: clientParam('device_id'),
       local_app_id: clientParam('aid'),
       sandbox_auth_type: TASK_SANDBOX_AUTH_ALLOW_ALL,
     },
-    agent_task_param_change: {
-      runtime_changed: false,
-      device_changed: false,
-      sandbox_auth_type_changed: false,
-    },
-    ...(prompt !== undefined
-      ? { task_input_json: JSON.stringify({ text: prompt, files: [], skills: [] }) }
+    /**
+     * `server_do_compare: true` — the client asks the server to compare this
+     * envelope against its own view of the environment.
+     *
+     * The captured real client sends it on EVERY task request. The plain-chat
+     * path of this plugin already sent it ({@link buildChatBody}); the task
+     * path did not, so the two paths disagreed about the same field.
+     */
+    server_do_compare: true,
+    ...(taskInputJson !== undefined
+      ? { task_input_json: taskInputJson }
       : {}),
+  }
+}
+
+/**
+ * `task_input_json` — the structured envelope a task turn carries.
+ *
+ * THIS IS WHERE THE NON-USER CONTEXT GOES. The chat path has only one
+ * `text_block`, so DSH's system prompt, skill catalogue and connector list had to
+ * be flattened into it — which is why the Doubao client's message box showed the
+ * whole harness instead of the sentence the user typed. A task turn has a proper
+ * field for that material, so the message stays exactly what the human wrote.
+ *
+ * SHAPE FROM THE CAPTURED CLIENT (2026-11-25 / 2026-11-26):
+ *   {"agents_md":{"files":[],"state":2},"schema_version":1,
+ *    "home_dir":"C:\\Users\\乐幻","project_context":{...},
+ *    "pwsh_version":"7.6.4","localConnectors":[]}
+ *
+ * EXACTLY SIX KEYS. The real client sends no `text` and no `skills` here: the
+ * user's own sentence travels in `messages[].content_block[].content.text_block`
+ * (verified in the capture — `block_type: 10000`, the user's words verbatim),
+ * and the skill list is carried by the server's own skill machinery. An earlier
+ * build of this plugin put `text` and `skills` in here as well; both were
+ * inventions, and `text` in particular duplicated the user's turn inside a
+ * field the server does not read.
+ *
+ * `project_context` IS WHERE THE WORKSPACE IS DECLARED. The captured client,
+ * pointed at a real project folder, sends:
+ *
+ *   {"project_id":"…","project_name":"dsh-plugins","projectUserRole":"owner",
+ *    "folders":[{"folder_name":"dsh-plugins","path":"…\\dsh-plugins","is_primary":true}]}
+ *
+ * and when there is no project folder it sends `{}`. This plugin sends the
+ * same shape for the session's own working directory — which is how Doubao
+ * learns the project it is working in, and why it can answer "what is your
+ * workspace" correctly.
+ *
+ * `schema_version: 1` and `agents_md.state: 2` are the client's own values and are
+ * kept literal: they describe the wire protocol, not a preference. `home_dir`
+ * and `pwsh_version` are read from THIS machine because the cloud plans against
+ * them, and a wrong value would make the runtime look at a path that does not
+ * exist.
+ */
+export function buildTaskInputJson(
+  prompt: string,
+  options: {
+    /** DSH connectors available to this turn, by name. */
+    connectors?: readonly string[]
+    /** Skill names the host exposed, for the agent's own routing. */
+    skills?: readonly string[]
+    /**
+     * The session's working directory — the project this task works in.
+     *
+     * Declared in `project_context.folders` the way the captured client
+     * declares a project folder.
+     */
+    workspace?: string
+    /**
+     * Names of the tools THIS request can actually execute, mapped from the
+     * server's task vocabulary to the host's (`Bash`→`pwsh`, `Read`→`read`, …).
+     *
+     * WHY A CONTEXT SECTION. The server-side agent has a FIXED tool vocabulary
+     * (`Bash`, `computer_use_tool`, …) that does not adapt to what the host
+     * declares. A tool it dispatches that nobody can run costs a full
+     * dispatch→error→re-plan round trip — observed as 25 consecutive `NO MATCH`
+     * `Bash` calls while the agent kept re-planning. Telling it up front what IS
+     * runnable (and what is NOT) steers it to reachable tools on the first try.
+     */
+    runnableTools?: readonly string[]
+    /** Server-side tools that cannot run here, named so the agent avoids them. */
+    unavailableTools?: readonly string[]
+  } = {},
+): Record<string, unknown> {
+  const sections: string[] = []
+  if (options.runnableTools !== undefined && options.runnableTools.length > 0) {
+    sections.push(
+      '本机可执行的工具（调用这些名称）：'
+      + options.runnableTools.join('、'),
+    )
+  }
+  if (options.unavailableTools !== undefined && options.unavailableTools.length > 0) {
+    sections.push(
+      '本机无法执行的工具（不要调用，改用上面列出的工具达成同样目的）：'
+      + options.unavailableTools.join('、'),
+    )
+  }
+  const workspace = options.workspace
+  const folderName = workspace === undefined ? '' : basename(workspace)
+  return {
+    agents_md: { files: [], state: 2 },
+    schema_version: 1,
+    home_dir: homedir(),
+    /**
+     * The project this task works in, in the captured client's own shape.
+     *
+     * The `folders` entry is the part that matters: it is where Doubao reads
+     * the working directory from, and where it looks when it answers "what is
+     * your workspace". `project_id` is not something this plugin can know (the
+     * real client's id belongs to the Doubao client's own project registry), so
+     * it is omitted rather than faked; the capture shows `project_id` absent
+     * for a plain chat folder too.
+     */
+    project_context: workspace === undefined
+      ? {}
+      : {
+          project_name: folderName,
+          projectUserRole: 'owner',
+          folders: [
+            {
+              folder_name: folderName,
+              path: workspace,
+              is_primary: true,
+            },
+          ],
+          /**
+           * The executable-tool guidance rides alongside the project facts.
+           *
+           * `project_context` is a free-form object in the capture, so a
+           * `tool_availability` key does not fight any schema the server
+           * validates. It is only present when there is something to say.
+           */
+          ...sections.length > 0 ? { tool_availability: sections.join('\n') } : {},
+        },
+    pwsh_version: '7.6.4',
+    // Connector names, not credentials: the client sends `[]` when the user has
+    // none, and a task agent reads this list to decide whether a connector-backed
+    // step is possible at all.
+    localConnectors: [...(options.connectors ?? [])],
   }
 }
 
@@ -516,6 +1010,21 @@ export function withImagePrefix(prompt: string, options: ChatRequestOptions = {}
   if (!isImageTurn) return prompt
   if (/^\s*(生成图片|生成一张|画一张|画个|绘制)/.test(prompt)) return prompt
   return `生成图片：${prompt}`
+}
+
+/**
+ * Mode id the model picker groups by.
+ *
+ * The captured chat request carries "1" in BOTH `conversation_init_ext` and
+ * `aggregate_params`, whereas 「工作任务」 models (`seed-lite-7b`, `5`, `9`)
+ * carry "3". Grouped by whether the turn is a 工作任务 rather than by whether
+ * the id is a catalog entry: a discovered task model needs "3" exactly like
+ * 2.1 Pro does.
+ *
+ * Exported because the branch endpoint repeats this value in `ext.mode_id`.
+ */
+export function modeIdOf(options: ChatRequestOptions = {}): string {
+  return (process.env.DSH_DOUBAO_MODE_ID ?? '').trim() || (taskModeEnabled(options) ? '3' : '1')
 }
 
 export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) {
@@ -560,7 +1069,7 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
    */
   // Grouped by whether this turn is a 工作任务, not by whether the id is a catalog
   // entry: a discovered task model needs mode_id "3" exactly like 2.1 Pro does.
-  const modeId = (process.env.DSH_DOUBAO_MODE_ID ?? '').trim() || (task ? '3' : '1')
+  const modeId = modeIdOf(options)
   /**
    * The client's own default for `general_task_param` on an ordinary turn.
    *
@@ -573,11 +1082,14 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
         localMessageId,
         taskWorkspaceOf(options),
         taskModelSelected ? prompt : undefined,
+        options.taskToolAvailability,
       )
     : plainTaskParam
   const modelExtraParams: Record<string, string> = taskModelSelected
     ? {
-        input_token_limit: '256k',
+        // Per-model override from the settings (`contextLimits`); without one the
+        // captured client's literal "256k" is kept unchanged.
+        input_token_limit: taskInputLimitFor(model.id),
         ...(model.id === 'seed-lite-7b' ? { reasoning_effort: levelIdOf(level.level) } : {}),
       }
     : {}
@@ -630,9 +1142,34 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       // Anything else starts a new conversation.
       need_create_conversation: options.continueConversation !== true,
       conversation_init_option: { need_ack_conversation: true },
-      ...(taskModelSelected && options.continueConversation !== true
-        ? { conversation_mode: 2 }
-        : {}),
+      /**
+       * `conversation_mode` 真实客户端**每一轮都发**（普通聊天为 1，工作任务为 2）。
+       *
+       * 之前只在 task 分支发送，普通聊天完全不带这个字段 —— 而它参与 `a_bogus`
+       * 的 body 摘要，缺了会让签名与"服务端期望的 body"对不上。实测补齐后
+       * 请求从 `710022004`（风控拒绝）变成能进入业务处理。
+       */
+      conversation_mode: taskModelSelected && options.continueConversation !== true ? 2 : 1,
+      /**
+       * 来源渠道与排队状态。
+       *
+       * 这两个字段真实客户端每轮都带，且 `queue_client_state` 直接反映客户端对
+       * 排队系统的认知（是否启用、队列是否为空、提交模式）。缺失它们会让请求
+       * 看起来不像真实客户端 —— 实测这正是 `710022004` 的触发条件之一。
+       */
+      user_ug_source_info: {
+        channel: 'desktopdaoliu_browser',
+        landing_page_url: 'https://www.doubao.com/chat?channel=desktopdaoliu_browser&source=desktopdaoliu_browser',
+        source: 'desktopdaoliu_browser',
+        channel_v2: 'desktopdaoliu_browser',
+        landing_page_url_v2: 'https://www.doubao.com/chat?channel=desktopdaoliu_browser&source=desktopdaoliu_browser',
+        source_v2: 'desktopdaoliu_browser',
+      },
+      queue_client_state: {
+        queue_enabled: false,
+        queue_is_empty: true,
+        queue_submit_mode: 2,
+      },
       // The model and the mode are declared here as well as in `model_config`.
       // The captured request does both; the server reads this pair first.
       conversation_init_ext: {
@@ -664,7 +1201,9 @@ export function buildChatBody(prompt: string, options: ChatRequestOptions = {}) 
       model_config: {
         model_item_key: model.id,
         // Empty in the captured chat request; in 「工作任务」 mode, carries
-        // `input_token_limit: "256k"` (and `reasoning_effort` for seed-lite-7b).
+        // `input_token_limit` (the captured client sends the literal "256k";
+        // the settings' per-model `contextLimits` override replaces it) and
+        // `reasoning_effort` for seed-lite-7b.
         model_extra_params: modelExtraParams,
         reasoning_effort: level.level,
       },
@@ -1237,6 +1776,497 @@ export async function applyTaskBookkeeping(
   return { ok: true, message: 'ok' }
 }
 
+/**
+ * POST to one of the `tool_local` endpoints.
+ *
+ * Shared by the in-turn responder and by the cross-request machinery, because
+ * both must present the same identity and absorb the same rotated cookies — a
+ * second identity here would be the mismatch that invites 710022004.
+ */
+async function postTaskJson(
+  credentials: DoubaoCredentials,
+  endpoint: string,
+  payload: unknown,
+  options: {
+    signal?: AbortSignal | undefined
+    desktopIdentity?: boolean
+    referer?: string
+    imShape?: boolean
+    /** Additional request headers the captured client sends on this endpoint. */
+    extraHeaders?: Record<string, string>
+    /** Force `application/json; encoding=utf-8` on the desktop query shape. */
+    jsonEncoding?: boolean
+  } = {},
+): Promise<Record<string, any> | undefined> {
+  const url = options.imShape === true
+    ? buildImQueryUrl(endpoint)
+    : buildQueryUrl(endpoint, credentials.pairs.get('msToken'), null, options.desktopIdentity === true)
+  const headers = buildHeaders(credentials, {
+    /**
+     * `; encoding=utf-8` IS REQUIRED on the IM endpoints.
+     *
+     * `application/json` alone answers HTTP 502 from the gateway while the
+     * identical body with `application/json; encoding=utf-8` answers
+     * `status_code: 0` — measured 2026-12-02 by sending both against one
+     * live reply. The chat endpoint accepts either.
+     */
+    'content-type': options.imShape === true || options.jsonEncoding === true
+      ? 'application/json; encoding=utf-8'
+      : 'application/json',
+    accept: 'application/json, text/plain, */*',
+    ...(options.referer !== undefined ? { Referer: options.referer } : {}),
+    ...(options.extraHeaders ?? {}),
+  }, null)
+  delete headers['last-event-id']
+  const requestBody = JSON.stringify(payload)
+  /** 调试抓包：DSH_DOUBAO_WIRE_CAPTURE=1 时把每个 task 请求/响应写到 JSONL。 */
+  const wireCapture = process.env.DSH_DOUBAO_WIRE_CAPTURE === '1'
+  const wirePath = process.env.DSH_DOUBAO_WIRE_CAPTURE_FILE ?? join(homedir(), '.dsh', 'doubao-wire-capture.jsonl')
+  const wireStart = Date.now()
+  if (wireCapture) {
+    try {
+      appendFileSync(wirePath, JSON.stringify({
+        phase: 'request', t: wireStart, endpoint: new URL(url).pathname,
+        query: url.slice(url.indexOf('?') + 1), body: requestBody,
+      }) + '\n')
+    } catch { /* capture must never break the request */ }
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: requestBody,
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  })
+  absorbSetCookies(res.headers)
+  const text = await res.text()
+  if (wireCapture) {
+    try {
+      appendFileSync(wirePath, JSON.stringify({
+        phase: 'response', t: Date.now(), ms: Date.now() - wireStart,
+        endpoint: new URL(url).pathname,
+        serverTiming: res.headers.get('server-timing'),
+        text: text.slice(0, 4000),
+      }) + '\n')
+    } catch { /* ignore */ }
+  }
+  if (!res.ok) throw new Error(`Doubao task endpoint failed with HTTP ${res.status}`)
+  return JSON.parse(text) as Record<string, any>
+}
+
+/**
+ * Query string for the IM endpoints (`/im/*`).
+ *
+ * NOT the chat shape. The captured `break_stream_msg` request carries
+ * `os`, `doubao_pc_version` and `runtime`, and does NOT carry
+ * `device_id` / `tea_uuid` / `web_id` / `fp` / `tz_name`. Sending the chat
+ * shape answered HTTP 502 from the gateway (measured 2026-12-02); this exact
+ * shape answers `status_code: 0`.
+ */
+function buildImQueryUrl(endpoint: string): string {
+  const params = new URLSearchParams({
+    version_code: '20800',
+    language: 'zh',
+    device_platform: 'web',
+    doubao_device_platform: 'desktop',
+    aid: '582478',
+    os: 'windows',
+    real_aid: '582478',
+    pkg_type: 'release_version',
+    pc_version: DOUBAO_VERSION,
+    doubao_pc_version: DOUBAO_VERSION,
+    region: 'CN',
+    sys_region: 'CN',
+    samantha_web: '1',
+    web_platform: 'desktop',
+    'use-olympus-account': '1',
+    runtime: 'web',
+    runtime_version: RUNTIME_VERSION,
+    client_platform: 'pc_client',
+    chromium_version: CHROMIUM_VERSION,
+    channel: 'win',
+  })
+  return `${endpoint}?${params.toString()}`
+}
+
+/** The IM endpoint that interrupts a running reply (cmd 2240). */
+const BREAK_STREAM_ENDPOINT = 'https://www.doubao.com/im/message/break_stream_msg'
+
+/**
+ * Tell Doubao to STOP the running reply.
+ *
+ * WHY THIS EXISTS. Cancelling our own fetch closes OUR side of the socket; the
+ * server keeps generating, and its agent keeps dispatching tools into a
+ * conversation nobody is reading. The user then sees Doubao "still working"
+ * after they pressed stop in DSH.
+ *
+ * The Doubao client stops a reply through the IM protocol, NOT by dropping the
+ * SSE connection: `POST /im/message/break_stream_msg` with `cmd: 2240` and
+ * `break_reason: 7` (measured 2026-12-01 from a capture of the real Stop
+ * button — telemetry calls it `click_break_button`). There is no
+ * `/chat/stop`, `/chat/abort` or `/chat/cancel` endpoint.
+ *
+ * Best-effort by design: a failed break must not turn a user cancellation into
+ * an error, and the server also ends the reply on its own when the stream ends.
+ */
+export interface BreakStreamResult {
+  /** True when the server acknowledged with `status_code: 0`. */
+  ok: boolean
+  /** Raw HTTP status, for diagnosis. */
+  httpStatus?: number
+  /** The server's own `status_code` / `status_desc`, when it answered. */
+  statusCode?: number
+  statusDesc?: string
+  /** Transport or parse failure text. */
+  error?: string
+}
+
+/**
+ * Tell Doubao to STOP the running reply.
+ *
+ * WHY THIS EXISTS. Cancelling our own fetch closes OUR side of the socket; the
+ * server keeps generating, and its agent keeps dispatching tools into a
+ * conversation nobody is reading. The user then sees Doubao "still working"
+ * after they pressed stop in DSH.
+ *
+ * The Doubao client stops a reply through the IM protocol, NOT by dropping the
+ * SSE connection: `POST /im/message/break_stream_msg` with `cmd: 2240` and
+ * `break_reason: 7` (measured from captures of the real Stop button).
+ *
+ * Returns the server's actual answer rather than a bare boolean: a silent
+ * `false` is indistinguishable from a transport error, and that ambiguity is
+ * what made this path look "wired" while never working.
+ */
+export async function breakStreamMessageDetailed(
+  credentials: DoubaoCredentials,
+  options: { conversationId: string; replyMessageId: string },
+): Promise<BreakStreamResult> {
+  if (options.conversationId === '' || options.replyMessageId === '') {
+    return { ok: false, error: 'missing conversationId or replyMessageId' }
+  }
+  const payload = {
+    cmd: 2240,
+    uplink_body: {
+      break_stream_msg_uplink_body: {
+        reply_msg_id: options.replyMessageId,
+        message_id: '',
+        conversation_id: options.conversationId,
+        conversation_type: 3,
+        // 7 = the user pressed the Stop button (the client's own value).
+        break_reason: 7,
+      },
+    },
+    sequence_id: randomUUID(),
+    channel: 2,
+    version: '1',
+  }
+  try {
+    /**
+     * The IM endpoint wants the WEB referer, not the desktop one.
+     *
+     * `buildHeaders` defaults to `chrome://doubao-chat/` (right for the chat SSE
+     * and for `tool_local`), but `break_stream_msg` answered HTTP 502 with it —
+     * measured 2026-12-02 against a real task. The captured Stop-button request
+     * carries `https://www.doubao.com/`, so this call overrides just that header.
+     */
+    const response = await postTaskJson(credentials, BREAK_STREAM_ENDPOINT, payload, {
+      desktopIdentity: true,
+      referer: 'https://www.doubao.com/',
+      imShape: true,
+    })
+    const statusCode = typeof response?.status_code === 'number' ? response.status_code : undefined
+    const statusDesc = typeof response?.status_desc === 'string' ? response.status_desc : undefined
+    return {
+      ok: statusCode === 0,
+      ...(statusCode !== undefined ? { statusCode } : {}),
+      ...(statusDesc !== undefined ? { statusDesc } : {}),
+    }
+  } catch (error) {
+    return { ok: false, error: (error as Error)?.message ?? String(error) }
+  }
+}
+
+/** Boolean convenience wrapper; see {@link breakStreamMessageDetailed}. */
+export async function breakStreamMessage(
+  credentials: DoubaoCredentials,
+  options: { conversationId: string; replyMessageId: string },
+): Promise<boolean> {
+  return (await breakStreamMessageDetailed(credentials, options)).ok
+}
+
+/* ------------------------------------------------------------------ *
+ * Conversation branches (「分支」)
+ * ------------------------------------------------------------------ */
+
+/** The IM endpoint that creates a conversation — including a fork of one. */
+export const CREATE_CONVERSATION_ENDPOINT = 'https://www.doubao.com/im/conversation/create'
+/** The IM endpoint that reads one conversation's message chain. */
+export const CHAIN_SINGLE_ENDPOINT = 'https://www.doubao.com/im/chain/single'
+
+export interface BranchCreateResult {
+  /** True when the server answered `status_code: 0` AND named a new conversation. */
+  ok: boolean
+  /** The branch conversation's id — what the next turn continues. */
+  conversationId?: string
+  /** Lineage the server echoed in `extra`, for verification and logs. */
+  forkFromConversationId?: string
+  forkSourceMessageId?: string
+  forkSeq?: string
+  statusCode?: number
+  statusDesc?: string
+  error?: string
+}
+
+/** `extra` on a conversation is a JSON STRING, not an object; parse defensively. */
+function parseConversationExtra(value: unknown): Record<string, unknown> {
+  if (typeof value !== 'string' || value === '') return {}
+  try {
+    const parsed = JSON.parse(value) as unknown
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Create a BRANCH of an existing Doubao conversation.
+ *
+ * Mirrors the desktop client's 「分支」 button, captured end-to-end in
+ * `docs/豆包分支_解析结果/031_…im_conversation_create`: cmd 1100 with a
+ * `create_conv_uplink_body` naming the source conversation and the last message
+ * the branch inherits. The server answers with a NEW conversation id whose
+ * history already contains everything up to that message, so the following
+ * `/chat/completion` continues the branch with a plain delta.
+ *
+ * The request URL/headers copy that capture: the DESKTOP query shape (the IM
+ * endpoints are also served on it, and it carries the `device_id` the account
+ * is bound to), `application/json; encoding=utf-8`, and the web Referer.
+ *
+ * Best-effort by design: a failed branch must not fail the turn — the caller
+ * falls back to a fresh conversation, which is what the plugin did before this
+ * feature existed.
+ */
+export async function createBranchConversationDetailed(
+  credentials: DoubaoCredentials,
+  input: BranchCreateInput,
+): Promise<BranchCreateResult> {
+  if (input.sourceConversationId === '' || input.sourceMessageId === '') {
+    return { ok: false, error: 'missing sourceConversationId or sourceMessageId' }
+  }
+  try {
+    const response = await postTaskJson(
+      credentials,
+      CREATE_CONVERSATION_ENDPOINT,
+      buildBranchCreateBody(input),
+      {
+        desktopIdentity: true,
+        referer: 'https://www.doubao.com/',
+        jsonEncoding: true,
+      },
+    )
+    const statusCode = typeof response?.status_code === 'number' ? response.status_code : undefined
+    const statusDesc = typeof response?.status_desc === 'string' ? response.status_desc : undefined
+    const info = response?.downlink_body?.create_conv_downlink_body?.conversation_info as
+      | Record<string, unknown>
+      | undefined
+    const conversationId = typeof info?.conversation_id === 'string' ? info.conversation_id : undefined
+    const extra = parseConversationExtra(info?.extra)
+    const asString = (value: unknown): string | undefined =>
+      typeof value === 'string' && value !== '' ? value : undefined
+    return {
+      ok: statusCode === 0 && conversationId !== undefined,
+      ...(conversationId !== undefined ? { conversationId } : {}),
+      ...(asString(extra.fork_from_conversation_id) !== undefined
+        ? { forkFromConversationId: asString(extra.fork_from_conversation_id)! }
+        : {}),
+      ...(asString(extra.source_message_id) !== undefined
+        ? { forkSourceMessageId: asString(extra.source_message_id)! }
+        : {}),
+      ...(asString(extra.fork_seq) !== undefined ? { forkSeq: asString(extra.fork_seq)! } : {}),
+      ...(statusCode !== undefined ? { statusCode } : {}),
+      ...(statusDesc !== undefined ? { statusDesc } : {}),
+      ...(conversationId === undefined ? { error: 'branch response carried no conversation_id' } : {}),
+    }
+  } catch (error) {
+    return { ok: false, error: (error as Error)?.message ?? String(error) }
+  }
+}
+
+export interface ConversationTailResult {
+  ok: boolean
+  /** Highest `index_in_conv` message id — the message a branch should fork at. */
+  lastMessageId?: string
+  /** Every message id read, oldest first. */
+  messageIds?: string[]
+  error?: string
+}
+
+/**
+ * Read the TAIL of a conversation's message chain.
+ *
+ * Used when no turn id was recorded for a fork point (the parent predates this
+ * feature, or the host restarted): `im/chain/single` with `anchor_index` at the
+ * maximum 64-bit value and `direction: 1` returns the newest messages, and the
+ * highest `index_in_conv` is exactly the message the client's own 「分支」
+ * button would copy up to.
+ */
+export async function fetchConversationTail(
+  credentials: DoubaoCredentials,
+  conversationId: string,
+  limit = 20,
+): Promise<ConversationTailResult> {
+  if (conversationId === '') return { ok: false, error: 'missing conversationId' }
+  const payload = {
+    cmd: 3100,
+    uplink_body: {
+      pull_singe_chain_uplink_body: {
+        conversation_id: conversationId,
+        // The captured client sends 9007199254740991 (2^53-1), not -1.
+        anchor_index: 9007199254740991,
+        conversation_type: 3,
+        direction: 1,
+        limit,
+        ext: {},
+        filter: { index_list: [] },
+        evaluate_ab_params: '',
+        evaluate_common_params: '',
+        option: { lazy_load_strategy: 0 },
+      },
+    },
+    sequence_id: randomUUID(),
+    channel: 2,
+    version: '1',
+  }
+  try {
+    const response = await postTaskJson(credentials, CHAIN_SINGLE_ENDPOINT, payload, {
+      desktopIdentity: true,
+      referer: 'https://www.doubao.com/',
+      jsonEncoding: true,
+    })
+    const messages = response?.downlink_body?.pull_singe_chain_downlink_body?.messages as unknown
+    if (!Array.isArray(messages)) return { ok: false, error: 'chain response carried no messages' }
+    const rows = messages
+      .filter((row): row is Record<string, unknown> => row !== null && typeof row === 'object')
+      .map((row) => ({
+        id: typeof row.message_id === 'string' ? row.message_id : '',
+        index: Number.parseInt(String(row.index_in_conv ?? ''), 10),
+      }))
+      .filter((row) => row.id !== '' && Number.isFinite(row.index))
+      .sort((a, b) => a.index - b.index)
+    if (rows.length === 0) return { ok: false, error: 'chain response carried no usable message ids' }
+    return {
+      ok: true,
+      lastMessageId: rows[rows.length - 1]!.id,
+      messageIds: rows.map((row) => row.id),
+    }
+  } catch (error) {
+    return { ok: false, error: (error as Error)?.message ?? String(error) }
+  }
+}
+
+/** Endpoint serving a conversation's own (server-side) title. */
+const CONVERSATION_INFO_ENDPOINT = 'https://www.doubao.com/im/conversation/info'
+
+/**
+ * Read the conversation name Doubao itself stores for `conversationId`.
+ *
+ * 「工作任务」 keeps its context server-side, keyed by conversation id — including
+ * the conversation name the Doubao client shows. DSH generates its OWN session
+ * title through a separate LLM call, which costs quota and produces a different
+ * label. This helper reads the authoritative name through the same lightweight
+ * `im/conversation/info` (cmd 1110) call the Doubao desktop client makes, so DSH
+ * can use the name the user already sees.
+ *
+ * Best-effort: returns `undefined` on any failure so the caller falls back to
+ * DSH's own title generation rather than breaking a session.
+ */
+export async function fetchConversationName(
+  credentials: DoubaoCredentials,
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  if (conversationId === '') return undefined
+  try {
+    const payload = {
+      cmd: 1110,
+      uplink_body: {
+        get_conv_info_uplink_body: {
+          conversation_id: conversationId,
+          bot_id: '',
+          ext: { cold_start: 'true' },
+          conversation_type: 3,
+          option: { need_bot_info: true },
+        },
+      },
+      sequence_id: randomUUID(),
+      channel: 2,
+      version: '1',
+    }
+    const response = await postTaskJson(credentials, CONVERSATION_INFO_ENDPOINT, payload, {
+      signal,
+      desktopIdentity: true,
+    })
+    const name = response?.downlink_body?.get_conv_info_downlink_body?.conversation_info?.name
+    return typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Post a finished tool result upstream, out of band.
+ *
+ * This is the half of the cycle that makes DSH execution possible: the tool runs
+ * in the HOST, and its output is delivered to the waiting task agent here,
+ * without any chat message being created. Verified against a real turn
+ * (2026-11-26): the chat stream can be closed entirely and these posts still
+ * advance the task, each returning `code: 0`.
+ */
+export async function submitTaskToolResult(
+  credentials: DoubaoCredentials,
+  params: {
+    uniqueKey: string
+    msgSeq: number
+    sandboxId: string
+    toolCallId: string
+    toolName: string
+    text: string
+    isError: boolean
+  },
+): Promise<{ ok: boolean; detail: string }> {
+  // The device/app ids are read HERE, from the same resolver `runTaskTurn` uses:
+  // a caller-supplied id could disagree with the one the task was opened under,
+  // and the message id would then name a message the server never created.
+  const deviceId = clientParam('device_id')
+  const aid = clientParam('aid')
+  const msgId = `${params.uniqueKey}:${deviceId}:${aid}:message:${params.msgSeq}`
+  try {
+    const uploaded = await postTaskJson(credentials, TOOL_LOCAL_UPLOAD_TOOL_CALL_ENDPOINT, {
+      sandbox_id: params.sandboxId,
+      device_id: deviceId,
+      tool_result: {
+        id: params.toolCallId,
+        name: params.toolName,
+        isError: params.isError,
+        // Same envelope the desktop client sends: one text block.
+        content: [{ type: 'text', text: params.text }],
+        structured_result: {},
+      },
+    }, { desktopIdentity: true })
+    if (uploaded?.code !== 0) {
+      return { ok: false, detail: `upload rejected (code ${String(uploaded?.code)})` }
+    }
+    const completed = await postTaskJson(credentials, TOOL_LOCAL_COMPLETE_ENDPOINT, { msg_id: msgId }, { desktopIdentity: true })
+    if (completed?.code !== 0) {
+      return { ok: false, detail: `complete rejected (code ${String(completed?.code)})` }
+    }
+    return { ok: true, detail: 'reported' }
+  } catch (error) {
+    return { ok: false, detail: (error as Error).message }
+  }
+}
+
 async function runToolLocalResponder(
   uniqueKey: string,
   credentials: DoubaoCredentials,
@@ -1244,31 +2274,30 @@ async function runToolLocalResponder(
   signal: AbortSignal | undefined,
   declaredTools: readonly InboundTool[],
   onToolCalls: (calls: EmulatedToolCall[]) => void,
+  /**
+   * Called instead of executing a `tool_call` in-process.
+   *
+   * The handler records which message is waiting on which tool, and which `seq`
+   * to resume from. Nothing is executed here: DSH runs the tool and the result
+   * arrives on the NEXT request (see `doubao-task-session.ts` for the cycle).
+   */
+  onToolHandoff: (handoff: {
+    toolCallId: string
+    toolName: string
+    msgSeq: number
+    sandboxId: string
+    nextSeq: number
+  }) => void,
+  /** Starting `seq`. A resumed task continues where it stopped. */
+  startSeq = 0,
 ): Promise<boolean> {
   let localOperationRejected = false
-  const msToken = credentials.pairs.get('msToken')
   // Same identity as the task turn that produced these calls: the session is a
   // web session, and a second identity here would be the same mismatch again.
-  const postToolJson = async (endpoint: string, payload: unknown): Promise<Record<string, any> | undefined> => {
-    const url = buildQueryUrl(endpoint, msToken)
-    const headers = buildHeaders(credentials, {
-      'content-type': 'application/json',
-      accept: 'application/json, text/plain, */*',
-    })
-    delete headers['last-event-id']
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-      ...(signal ? { signal } : {}),
-    })
-    absorbSetCookies(res.headers)
-    const text = await res.text()
-    if (!res.ok) throw new Error(`Doubao task endpoint failed with HTTP ${res.status}`)
-    return JSON.parse(text) as Record<string, any>
-  }
+  const postToolJson = (endpoint: string, payload: unknown): Promise<Record<string, any> | undefined> =>
+    postTaskJson(credentials, endpoint, payload, { ...(signal !== undefined ? { signal } : {}) })
 
-  let seq = 0
+  let seq = startSeq
   let postStreamPolls = 0
   while (!signal?.aborted) {
     if (isStreamDone()) {
@@ -1287,6 +2316,91 @@ async function runToolLocalResponder(
     const msg = ack?.code === 0 ? ack?.data?.msgs?.[0] : undefined
     if (msg !== undefined) {
       const cmdCall = msg?.body?.cmd_call
+      /**
+       * A REAL tool invocation — `Bash`, `Read`, … — not workspace bookkeeping.
+       *
+       * This branch is what makes the plugin an actual 工作任务 runtime instead of
+       * only a workspace initializer. Its absence is why the desktop client had to
+       * be running: `tool_call` went unanswered here, so the client (when alive)
+       * picked it up, and with the client closed the turn simply hung.
+       *
+       * THE NAME IS THE WHOLE CONTRACT. The task agent names the tool the same way
+       * the client's own tool surface does (`Bash`, `Read`, `Write`, …), and the
+       * request that opened this turn declared the DSH tools available. So the
+       * mapping is: find the declared DSH tool whose name matches, hand its
+       * arguments through, and let the HOST execute it under its own permissions.
+       * Anything unmatched is reported back as an error — never claimed as done.
+       */
+      const toolCall = msg?.body?.tool_call
+      if (toolCall !== undefined) {
+        const toolId = String(toolCall.id ?? '')
+        const toolName = String(toolCall.name ?? '')
+        let toolArgs: Record<string, unknown> = {}
+        try {
+          const parsedArgs = JSON.parse(toolCall.input ?? '{}') as unknown
+          if (parsedArgs !== null && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)) {
+            toolArgs = parsedArgs as Record<string, unknown>
+          }
+        } catch {
+          toolArgs = {}
+        }
+        const bridged = taskToolCallToDshCall(toolName, toolArgs, declaredTools)
+        /**
+         * HAND IT TO DSH. DO NOT RUN IT HERE.
+         *
+         * This is the whole point of the cross-request state machine. Measured
+         * 2026-11-26: the chat stream and the `tool_local` channel are
+         * INDEPENDENT — cancelling the stream the instant it opens does not stop
+         * `tool_call` dispatch, and results post out of band with `code: 0`.
+         *
+         * So the plugin never needs to execute a tool mid-stream. It returns the
+         * call to the host as an OpenAI `tool_calls` item, DSH runs it under its
+         * own permissions/audit/confirmation, and the NEXT request arrives with a
+         * `role: "tool"` message carrying the result. That result is posted to
+         * `upload_tool_call_result` out of band and the poll resumes.
+         *
+         * WHY NOT EXECUTE IN-PROCESS (the previous revision did). It worked, but
+         * it bypassed DSH's entire tool permission model: no user confirmation, no
+         * audit trail, no `Bash` policy — only this plugin's own path check. A
+         * provider that silently reads and writes the user's disk is not something
+         * a plugin should ever be.
+         *
+         * A name no declared DSH tool matches is answered as an ERROR upstream, so
+         * the task agent can adjust; it is never reported as done.
+         */
+        if (bridged === undefined) {
+          const reason = `当前 DSH 请求没有声明与「${toolName}」匹配的工具，无法执行。`
+          try {
+            await postToolJson(TOOL_LOCAL_UPLOAD_TOOL_CALL_ENDPOINT, {
+              sandbox_id: String(toolCall.agent_meta?.sandbox_id ?? ''),
+              device_id: clientParam('device_id'),
+              tool_result: {
+                id: toolId,
+                name: toolName,
+                isError: true,
+                content: [{ type: 'text', text: reason }],
+                structured_result: {},
+              },
+            })
+            await postToolJson(TOOL_LOCAL_COMPLETE_ENDPOINT, { msg_id: msgId })
+          } catch {
+            return localOperationRejected
+          }
+          seq += 1
+          continue
+        }
+        // Remember what we handed over, so the next request can recognise the
+        // result that comes back and answer the right message id.
+        onToolHandoff({
+          toolCallId: toolId,
+          toolName,
+          msgSeq: seq,
+          sandboxId: String(toolCall.agent_meta?.sandbox_id ?? ''),
+          nextSeq: seq + 1,
+        })
+        onToolCalls([bridged])
+        return true
+      }
       const agentFinished = msg?.body?.agent_finished
       if (cmdCall !== undefined) {
         let inputObj: Record<string, any> = {}
@@ -1466,14 +2580,34 @@ async function streamOnce(
     warnedMissingFingerprint = true
     process.stderr.write('[identity] no web fingerprint; sending with the desktop identity — run: dsh-connect-doubao-doctor --fingerprint\n')
   }
-  const url = buildQueryUrl(CHAT_ENDPOINT, msToken, identity)
+  const unsignedUrl = buildQueryUrl(CHAT_ENDPOINT, msToken, identity, isTask)
   const headers = buildHeaders(credentials, { 'content-type': 'application/json' }, identity)
   const bodyObj = buildChatBody(prompt, options)
   const uniqueKey = bodyObj.option.unique_key
   const body = JSON.stringify(bodyObj)
+  /**
+   * `a_bogus` 请求签名。
+   *
+   * 豆包自 2026-12-02 起对 `/chat/completion` 强制校验这个参数：不带签名的请求
+   * 在 ~300ms 内被 `710022004 rate limited` 拒绝，带签名则进入正常推理流程。
+   * 关掉签名（或算法过期）在 DSH 侧的表现是 `EMPTY_RESPONSE` —— 风控在请求
+   * 到达模型前就掐断了，上游"成功返回空内容"。
+   *
+   * 签名输入是**除 a_bogus 外**的全部 query（含 msToken）加上请求体原文，
+   * 顺序不能变，`a_bogus` 必须排在最后。
+   */
+  const url = options.unsigned === true
+    ? unsignedUrl
+    : signUrl(unsignedUrl, body, {
+        userAgent: headers['user-agent'] ?? headers['User-Agent'] ?? '',
+        aid: Number(identity?.query?.aid ?? DOUBAO_SIGN_DEFAULTS.aid),
+        pageId: DOUBAO_SIGN_DEFAULTS.pageId,
+        sdkVersion: DOUBAO_SIGN_DEFAULTS.sdkVersion,
+      })
   // Image turns and task turns keep their specialized channels. Ordinary chat
   // can use the official page itself, including its model selection and signing.
   const useBrowserRelay = !isTask
+    && options.forceNode !== true
     && options.skill === undefined
     && options.modelKey !== DOUBAO_IMAGE_MODEL_ID
     && browserRelayEnabled()
@@ -1520,11 +2654,16 @@ async function streamOnce(
   let streamDone = false
   let taskToolCalls: EmulatedToolCall[] = []
   let localOperationRejected = false
-  const responderPromise = isTask
-    ? runToolLocalResponder(uniqueKey, credentials, () => streamDone, options.signal, options.declaredTools ?? [], (calls) => { taskToolCalls = calls })
-        .then((rejected) => { localOperationRejected = rejected })
-        .catch(() => {})
-    : Promise.resolve()
+  /**
+   * A 「工作任务」 NO LONGER RUNS ITS RESPONDER HERE.
+   *
+   * The task cycle needs to SUSPEND between DSH requests — hand a `tool_call` to
+   * the host, then resume when the result comes back — which a function that
+   * returns one response cannot express. It lives in {@link runTaskTurn} now, and
+   * `streamChat` enters it before reaching this point. What remains here is the
+   * plain-chat path, where the task fields are simply never set.
+   */
+  const responderPromise = Promise.resolve()
 
   let result: DoubaoChatResult | undefined
   let streamError: unknown
@@ -1550,7 +2689,6 @@ async function streamOnce(
   if (result === undefined) throw new Error('Doubao stream ended without a result')
   return taskToolCalls.length > 0 ? { ...result, toolCalls: taskToolCalls } : result
 }
-
 /**
  * Conservative direct-Node request controls.
  *
@@ -1719,6 +2857,66 @@ export async function streamChat(
     onEvent: (event) => options.callbacks?.onEvent?.(event),
   }
   const wanted = taskModeEnabled(options)
+  /**
+   * A 「工作任务」 goes through the suspendable cycle, not `streamOnce`.
+   *
+   * `streamOnce` returns ONE response: it cannot hand a tool to DSH and then be
+   * re-entered with the result. {@link runTaskTurn} does exactly one leg of that
+   * cycle per call, and the shim re-enters it on the next request.
+   *
+   * The caller supplies `taskState` when it already has a suspended task; on the
+   * first leg the options carry nothing and a fresh unique key is minted here.
+   */
+  if (wanted && options.taskState !== undefined) {
+    const credentials = options.credentials ?? loadDoubaoCredentials()
+    if (!credentials.ok) {
+      throw new DoubaoUpstreamError(
+        credentials.reason ?? 'Doubao credentials unavailable.',
+        undefined,
+        false,
+        { kind: 'session_dead' },
+      )
+    }
+    const outcome = await runTaskTurn(credentials, prompt, options, options.taskState)
+    trace('task', 'leg outcome', { textLen: String((outcome.text ?? '')).length, tools: outcome.toolCalls?.length ?? 0, toolSeq: outcome.toolSeq, nextSeq: outcome.nextSeq, serverToolName: outcome.serverToolName, sandboxId: outcome.sandboxId })
+    const result: DoubaoChatResult = {
+      text: outcome.text ?? '',
+      // A task turn never produces generated images; the field is required by the
+      // result shape, so it is stated explicitly rather than left absent.
+      images: [],
+      // The key the turn was actually opened under — a fresh turn adopts the one
+      // `buildChatBody` minted, and the caller needs it to park the handoff.
+      uniqueKey: outcome.uniqueKey,
+      ...(outcome.toolSeq !== undefined ? { toolSeq: outcome.toolSeq } : {}),
+      ...(outcome.nextSeq !== undefined ? { nextSeq: outcome.nextSeq } : {}),
+      /**
+       * Carry the live stream across the request boundary.
+       *
+       * These two fields are the reason a task can finish with an ANSWER instead
+       * of an empty reply: the upstream turn stays open while DSH runs the tool,
+       * and the final text is appended to the SAME stream. Dropping them here —
+       * which is what happened, `[leg] parked=false` on every resume — made the
+       * store park `undefined`, so the next leg re-requested instead of
+       * reattaching and the answer was never read.
+       */
+      ...(outcome.parkedStream !== undefined ? { parkedStream: outcome.parkedStream } : {}),
+      ...(outcome.parkedText !== undefined ? { parkedText: outcome.parkedText } : {}),
+      ...(outcome.parkedState !== undefined ? { parkedState: outcome.parkedState } : {}),
+      ...(outcome.emittedTextLen !== undefined ? { emittedTextLen: outcome.emittedTextLen } : {}),
+      // The assistant reply handle, so a cancellation can interrupt the
+      // SERVER rather than only closing our socket.
+      ...(outcome.replyMessageId !== undefined && outcome.replyMessageId !== ''
+        ? { replyMessageId: outcome.replyMessageId }
+        : {}),
+      ...(outcome.serverToolName !== undefined ? { serverToolName: outcome.serverToolName } : {}),
+      ...(outcome.sandboxId !== undefined ? { sandboxId: outcome.sandboxId } : {}),
+      ...(outcome.conversationId !== undefined ? { conversationId: outcome.conversationId } : {}),
+      ...(outcome.reasoningText !== undefined ? { reasoningText: outcome.reasoningText } : {}),
+      ...(outcome.toolCalls !== undefined ? { toolCalls: outcome.toolCalls } : {}),
+      thinking: (outcome.reasoningText ?? '') !== '',
+    }
+    return result
+  }
   const call = (taskMode: boolean): Promise<DoubaoChatResult> => {
     const execute = (): Promise<DoubaoChatResult> =>
       streamOnce(prompt, { ...options, callbacks: wrapped, taskMode })
@@ -1804,6 +3002,12 @@ async function consumeStream(
   const blockState = createBlockCollectState()
   let conversationId: string | undefined
   let messageId: string | undefined
+  /**
+   * The ASSISTANT reply's own id (`chat_id` in the server's ext), which is
+   * what `break_stream_msg` must cite. `messageId` is the QUESTION id and is
+   * the wrong handle for a break.
+   */
+  let replyMessageId: string | undefined
   let model: string | undefined
   let thinking = false
   let reasoningText: string | undefined
@@ -1991,6 +3195,9 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
         | Record<string, unknown>
         | undefined
       if (ext !== undefined && ext !== null && typeof ext === 'object') {
+        // `chat_id` is the reply handle `break_stream_msg` needs.
+        const chatId = ext.chat_id
+        if (typeof chatId === 'string' && chatId !== '') replyMessageId = chatId
         const agent = ext.intention_agent_name
         if (typeof agent === 'string' && agent !== '') intentionAgent = agent
         const reason = ext.expose_reason
@@ -2142,6 +3349,7 @@ function collectTelemetry(payload: unknown, target: DoubaoUpstreamTelemetry): vo
     ...(model !== undefined ? { model } : {}),
     ...(conversationId !== undefined ? { conversationId } : {}),
     ...(messageId !== undefined ? { messageId } : {}),
+    ...(replyMessageId !== undefined ? { replyMessageId } : {}),
     ...(reasoningParts.length > 0 ? { reasoningText: reasoningParts.join('') } : {}),
     ...(intentionAgent !== undefined ? { intentionAgent } : {}),
     ...(Object.keys(telemetry).length > 0 ? { telemetry } : {}),
@@ -2410,3 +3618,710 @@ export async function probeAccount(credentials: DoubaoCredentials): Promise<{ ok
     return { ok: false, detail: (error as Error).message }
   }
 }
+
+  /*
+ * ------------------------------------------------------------------ *
+ * 「工作任务」 as a DSH-executed tool loop
+ * ------------------------------------------------------------------ *
+ */
+
+/**
+ * The server-side task agent's tool vocabulary.
+ *
+ * Fixed by Doubao's `Agent-GeneralTask` — every capture dispatched from exactly
+ * this set regardless of what the request declared. `computer_use_tool` included
+ * because it appears on real tasks (screen capture / app listing) even though the
+ * plugin cannot run it.
+ */
+const TASK_SERVER_TOOL_NAMES = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'LS', 'computer_use_tool'] as const
+
+/** What one task turn produced: an answer, or tools the host must run. */
+export interface TaskTurnOutcome {  /** Final answer text, when the task completed. */
+  /** The assistant reply id (`chat_id`), for break_stream_msg. */
+  replyMessageId?: string | undefined
+  text?: string
+  /** Tools to hand back to DSH, when the task suspended. */
+  toolCalls?: EmulatedToolCall[]
+  /**
+   * `seq` the handed-over tool was dispatched on, and the next one to poll.
+   *
+   * `toolSeq` is what the result must be posted against; `nextSeq` is where the
+   * next leg resumes. Confusing them posted results against a message that did
+   * not exist, and the same tool was redispatched indefinitely.
+   */
+  toolSeq?: number
+  nextSeq?: number
+  /**
+   * The still-open SSE reader, handed back when a tool suspends the turn.
+   *
+   * The answer is written into this stream AFTER the tool loop ends, so it must
+   * survive to the next leg. Closing it at the handoff — the earlier design —
+   * threw the answer away.
+   */
+  parkedStream?: unknown
+  /** Answer text collected before the handoff, so none is lost on resume. */
+  parkedText?: string
+  /** Shared accumulator for the task's one upstream stream. */
+  parkedState?: TaskStreamState
+  /**
+   * How much of the cumulative stream text the previous leg already emitted to
+   * DSH. The next leg sends only what arrived since, so Doubao's running
+   * commentary reaches the host without any frame being duplicated.
+   */
+  emittedTextLen?: number
+  /** The tool name AS THE SERVER ISSUED IT, for the result envelope. */
+  serverToolName?: string
+  /** The sandbox the runtime declared; required on the tool result. */
+  sandboxId?: string
+  /** Thread id, so the next request can continue it. */
+  conversationId?: string
+  /** The task's own unique key, for the resumed request. */
+  uniqueKey: string
+  /** Reasoning text, when the turn thought. */
+  reasoningText?: string
+  model?: string
+  messageId?: string
+}
+
+/**
+ * Drive ONE task request and stop as soon as the task needs a tool.
+ *
+ * THE CYCLE (see `doubao-task-session.ts` for the state it leaves behind):
+ *
+ *   1. open the task; read a little of the stream to learn `conversation_id`
+ *   2. poll `msg/ack` from `startSeq`
+ *   3. `cmd_call`  → answer it in-place (workspace bookkeeping), keep going
+ *   4. `tool_call` → record the handoff, RETURN the call to the caller (§)
+ *   5. `agent_finished` → resume the stream at `start_seq` and collect the answer
+ *
+ * (§) The tool is NOT executed here. The caller turns it into OpenAI
+ * `tool_calls`, DSH runs it under its own permissions, and the result comes back
+ * as a `role: "tool"` message on the next request — which posts it upstream via
+ * {@link submitTaskToolResult} and re-enters this function at `startSeq`.
+ *
+ * WHY THE STREAM IS CLOSED EARLY. Measured 2026-11-26: the chat stream and the
+ * `tool_local` channel are independent. Cancelling the stream immediately does
+ * not stop dispatch, so there is nothing to wait for while a tool is pending —
+ * holding the stream open only burns a socket and delays the host.
+ */
+/**
+ * 把 SSE 流里记录的错误变成不可重试的上游错误。
+ *
+ * 只有 `rate limited` 是明确的风控：抛 `rate_limited`，shim 会发
+ * `x-should-retry: false` + 明确错误码，前端立即停止并提示用户去豆包
+ * 客户端过验证。其它流错误（超时等）也按不可重试处理 —— 重发整轮只会
+ * 在豆包侧重复提交同一提示词，用户已经在 22:10 那次会话里遇到过。
+ */
+function throwDoubaoStreamFailure(error: string): void {
+  if (error === '') return
+  const rateLimited = /rate limit|710022004|风控|frequent|频繁/i.test(error)
+  throw new DoubaoUpstreamError(
+    rateLimited
+      ? `豆包请求触发风控（${error}）。已停止，不再重试；请在豆包客户端完成验证或等待风控缓解后重试。`
+      : `豆包回复流中断（${error}）。已停止，不再重试以避免同一消息重复提交。`,
+    undefined,
+    false,
+    { kind: rateLimited ? 'rate_limited' : 'upstream' },
+  )
+}
+
+export async function runTaskTurn(
+  credentials: DoubaoCredentials,
+  prompt: string,  options: ChatRequestOptions & { signal?: AbortSignal | undefined; callbacks?: StreamCallbacks | undefined },
+  state: {
+    /** `unique_key` to continue, when resuming. Ignored on a fresh turn. */
+    uniqueKey: string
+    startSeq: number
+    conversationId?: string | undefined
+    /**
+     * True when this request continues an existing task.
+     *
+     * A RESUMED turn must reuse the original key (the server derived the message
+     * ids from it); a FRESH turn must keep the key `buildChatBody` minted, or the
+     * ids never match what the server created.
+     */
+    resume?: boolean | undefined
+    /** A reader parked by the previous leg, to reattach instead of re-requesting. */
+    parkedStream?: unknown
+    /** Text that leg had already collected. */
+    parkedText?: string
+    /** Shared accumulator to keep appending to. */
+    parkedState?: TaskStreamState
+    /** How much of the cumulative text a previous leg already emitted to DSH. */
+    emittedTextLen?: number
+  /** The tool name AS THE SERVER ISSUED IT, for the result envelope. */
+  serverToolName?: string
+  /** The sandbox the runtime declared; required on the tool result. */
+  sandboxId?: string
+  },
+): Promise<TaskTurnOutcome> {
+  const declared = options.declaredTools ?? []
+  /**
+   * Tell the agent up front what it can run here.
+   *
+   * The server-side task vocabulary is FIXED (`Bash`, `computer_use_tool`, …) and
+   * does not adapt to the host. Without this note the agent discovers a tool is
+   * unrunnable only AFTER dispatching it — a full dispatch→error→re-plan round
+   * trip each time (observed: 25 consecutive `Bash` `NO MATCH` calls). The
+   * mapping to host tools is computed from the SAME alias table the dispatcher
+   * uses, so the prompt can never disagree with what the dispatcher accepts.
+   */
+  const runnableTools: string[] = []
+  const unavailableTools: string[] = []
+  const parked = state.parkedStream as ReadableStreamDefaultReader<Uint8Array> | undefined
+  if (!parked) {
+    for (const serverName of TASK_SERVER_TOOL_NAMES) {
+      const mapped = taskToolCallToDshCall(serverName, {}, declared)
+      if (mapped !== undefined) runnableTools.push(`${serverName}（即 ${mapped.name}）`)
+      else unavailableTools.push(serverName)
+    }
+  }
+  const deviceId = clientParam('device_id')
+  const aid = clientParam('aid')
+  const identity = browserFingerprint()
+  const url = buildQueryUrl(CHAT_ENDPOINT, credentials.pairs.get('msToken'), identity, true)
+  const headers = buildHeaders(credentials, { 'content-type': 'application/json' }, identity)
+  /**
+   * task 请求用桌面客户端指纹，不用登录浏览器的网页指纹。
+   *
+   * query 已经是桌面身份（`aid=582478`，见 buildQueryUrl 的 preferDesktopIdentity
+   * 分支），UA / Referer / sec-ch-ua 必须讲同一套语言，否则风控看到的是
+   * "桌面 query + 网页 UA" 的混搭身份。下面几个值直接来自抓包实证。
+   * 签名也要用同一个 UA —— 环境串的 SM3 摘要包含 UA，用错 UA 会算出错误签名。
+   */
+  headers['User-Agent'] = taskDesktopUa()
+  headers['Referer'] = TASK_DESKTOP_REFERER
+  headers['sec-ch-ua'] = TASK_DESKTOP_SEC_CH_UA
+  const bodyObj = buildChatBody(prompt, {
+    ...options,
+    // Explicitly typed so the literal does not get inferred into the body's
+    // narrower `unique_key` template type further down.
+    taskMode: true as boolean,
+    // Tool availability goes into `task_input_json.project_context` so the agent
+    // plans against reachable tools on the FIRST try.
+    ...(!parked && (runnableTools.length > 0 || unavailableTools.length > 0)
+      ? { taskToolAvailability: { runnableTools, unavailableTools } }
+      : {}),
+    ...state.conversationId === undefined ? {} : { conversationId: state.conversationId, continueConversation: true },
+  } as ChatRequestOptions)
+  // THE BODY'S OWN KEY IS THE AUTHORITY.
+  //
+  // `buildChatBody` mints a `unique_key` and puts it in `option`. The MSG ID the
+  // server creates is derived from THAT value (`<key>:<device>:<aid>:message:<seq>`),
+  // so polling with any other key answers 710010702 forever — which is exactly
+  // what happened when a caller-supplied key was written over it. A resumed turn
+  // reuses the key the ORIGINAL request was opened under, which the caller passes
+  // in; a fresh turn adopts whatever the builder produced.
+  /**
+   * REUSE A PARKED STREAM, or open a new turn.
+   *
+   * When a task has already handed a tool to DSH, the upstream turn is STILL
+   * ALIVE and its SSE stream is still attached — the final answer will be written
+   * into that stream. Opening a second turn there produced duplicate tool
+   * dispatch and lost the answer (DSH: `returned a completed response with no
+   * content`). So a resumed leg reattaches to the parked reader instead.
+   */
+  trace('task', 'leg begin', { reattached: parked !== undefined, parkedTextLen: String((state.parkedText ?? '')).length, resume: state.resume === true })
+  let response: Response | undefined
+  let uniqueKey = state.uniqueKey
+  if (parked !== undefined) {
+    uniqueKey = state.uniqueKey
+  } else {
+    if (state.resume === true) {
+      ;(bodyObj.option as { unique_key: string }).unique_key = state.uniqueKey
+      uniqueKey = state.uniqueKey
+    } else {
+      uniqueKey = String((bodyObj.option as { unique_key: string }).unique_key)
+    }
+    bodyObj.option.start_seq = 0
+    if (state.conversationId !== undefined) {
+      bodyObj.option.need_create_conversation = false
+      bodyObj.client_meta.conversation_id = state.conversationId
+    }
+    /**
+     * 「工作任务 / 工具调用」的请求同样要签 `a_bogus`。
+     *
+     * 抓包实证（docs/豆包工作抓包_解析结果/120_POST_...chat_completion...）：
+     * desktop 客户端的 task 请求 query 末尾带 `a_bogus`（199 字符）。之前这条
+     * 路径只调 `buildQueryUrl` 就直接 fetch，没有签名 —— 结果就是那次
+     * 「分支相关」会话里模型反复调 `pwsh`、每步 `EMPTY_RESPONSE` 的根因：
+     * 风控在请求到达模型前就掐断了，DSH 只看到"成功但空内容"。
+     *
+     * 两个不能错的点：
+     *   1. 签名输入必须是**实际发出的 body 原文**，所以要在 bodyObj 所有
+     *      改写（resume 的 unique_key / conversation_id）完成之后再 stringify；
+     *   2. aid 取 `clientParam('aid')`（桌面端 = 582478），不是 identity 的网页 aid ——
+     *      `buildQueryUrl(..., true)` 用的是桌面身份，签名必须和它一致。
+     */
+    const taskBody = JSON.stringify(bodyObj)
+    const signedUrl = options.unsigned === true
+      ? url
+      : signUrl(url, taskBody, {
+          userAgent: String(headers['user-agent'] ?? headers['User-Agent'] ?? ''),
+          aid: Number(aid),
+          pageId: DOUBAO_SIGN_DEFAULTS.pageId,
+          sdkVersion: DOUBAO_SIGN_DEFAULTS.sdkVersion,
+        })
+    response = await fetch(signedUrl, {
+      method: 'POST',
+      headers,
+      body: taskBody,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      throw new DoubaoUpstreamError(
+        `Doubao task request failed with HTTP ${response.status}. ${detail.slice(0, 200)}`,
+        undefined,
+        false,
+        { httpStatus: response.status },
+      )
+    }
+    absorbSetCookies(response.headers)
+  }
+
+  let conversationId = state.conversationId ?? ''
+  const reasoning = ''
+
+  /**
+   * KEEP THE STREAM OPEN AND DRAIN IT, in the background.
+   *
+   * Cancelling it immediately looked like the clean answer — the two channels are
+   * independent once the task is RUNNING — but a task that has not started yet
+   * never starts: measured 2026-11-26, an immediate `cancel()` makes every
+   * `msg/ack` answer `710010702` ("message not created") until the budget runs
+   * out, while a turn whose stream is being read dispatches normally. So the
+   * server appears to tie turn creation to the stream being consumed.
+   *
+   * The pump therefore runs for the whole turn, accumulating answer text for the
+   * final report. It is deliberately NON-FATAL on `STREAM_ERROR`: a task midway
+   * through a tool loop can carry a risk-control or moderation frame that says
+   * nothing about whether commands are still dispatchable, and treating it as
+   * fatal failed turns that were in fact progressing.
+   */
+  /**
+   * The reader to drain: the PARKED one when resuming, else this turn's body.
+   *
+   * Keeping the same reader is the whole point — the answer is appended to the
+   * stream that is already open, so a resumed leg must not start a new one.
+   */
+  const reader = parked ?? response?.body?.getReader()
+  trace('stream', 'reader', { fromParked: parked !== undefined, attached: reader !== undefined })
+  /**
+   * ONE accumulator for the whole task, shared with every leg.
+   *
+   * A resumed leg receives the object parked by its predecessor, so text already
+   * collected is visible and the answer read after `agent_finished` is appended to
+   * the same place. Giving each leg its own object was the reason a leg could
+   * report `textLen=0` while its sibling pump had already read 36 characters.
+   */
+  const streamState: TaskStreamState = state.parkedState ?? { text: '', ended: false, error: '' }
+  /**
+   * How much of `streamState.text` this leg's CALLER has already emitted.
+   *
+   * The SSE pump accumulates Doubao's running commentary across the whole task —
+   * "我来帮你查一下…", intermediate findings, the final answer — but a task turn
+   * hands a tool to DSH and ends its HTTP response. Nothing forwards the text the
+   * pump collected BEFORE the tool dispatch, so DSH sees only tool_calls and the
+   * final conclusion while Doubao's side shows a normal flowing conversation.
+   *
+   * Each leg returns only the text collected SINCE the previous leg emitted, and
+   * the caller parks the cumulative length in the pending state. No frame is
+   * duplicated and none is lost.
+   */
+  let emittedTextLen = state.emittedTextLen ?? 0
+  const newTextSinceLastEmit = (): string => streamState.text.slice(emittedTextLen)
+  let pumpStopped = false
+  const pump = (async () => {
+    if (reader === undefined) { streamState.ended = true; return }
+    trace('stream', 'pump start', { carriedTextLen: streamState.text.length })
+    const decoder = new TextDecoder()
+    let buffered = ''
+    try {
+      while (!pumpStopped) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffered += decoder.decode(value, { stream: true })
+        const frames = buffered.split('\n\n')
+        buffered = frames.pop() ?? ''
+        for (const frame of frames) {
+          const eventMatch = /(?:^|\n)event:\s*(\S+)/.exec(frame)
+          const dataMatch = /(?:^|\n)data:\s*([\s\S]+)$/.exec(frame)
+          if (eventMatch?.[1] === undefined || dataMatch?.[1] === undefined) continue
+          let payload: any
+          try { payload = JSON.parse(dataMatch[1]) } catch { continue }
+          const name = eventMatch[1]
+          if (name === 'SSE_ACK') {
+            /**
+             * THE REPLY HANDLE ARRIVES HERE, in the second frame.
+             *
+             * Measured from the captures: `break_stream_msg.reply_msg_id`
+             * equals `SSE_ACK.query_list[0].question_id`. Waiting for a
+             * later frame meant a cancellation that lands early (a task leg
+             * returns on tool dispatch) had no id and could not interrupt.
+             */
+            const qid = (payload as any).query_list?.[0]?.question_id
+            if (typeof qid === 'string' && qid !== '') {
+              streamState.replyMessageId = qid
+              trace('stream', 'reply id from SSE_ACK', { qid: qid.slice(0, 12) })
+              // Report it IMMEDIATELY: a stop can arrive before this
+              // turn returns, and a handle learned only at return time is
+              // useless exactly when it is needed.
+              options.onReplyId?.(qid)
+            }
+          } else if (name === 'STREAM_MSG_NOTIFY') {
+          // Capture the reply handle here: a task leg returns on tool
+          // dispatch, before this id is parsed, and a cancellation arrives
+          // exactly then.
+          for (const blk of (payload as any).content?.content_block ?? []) {
+            const cid = blk?.content?.ext?.chat_id
+            if (typeof cid === 'string' && cid !== '') streamState.replyMessageId = cid
+              if (typeof cid === 'string' && cid !== '') trace('stream', 'chat_id captured', { cid: cid.slice(0, 12) })
+          }
+            for (const blk of payload.content?.content_block ?? []) {
+              const t = blk.content?.text_block?.text
+              if (typeof t === 'string') streamState.text += t
+            }
+          } else if (name === 'STREAM_CHUNK') {
+            for (const op of payload.patch_op ?? []) {
+              for (const blk of op.patch_value?.content_block ?? []) {
+                const t = blk.content?.text_block?.text
+                if (typeof t === 'string') streamState.text += t
+              }
+            }
+          } else if (name === 'CHUNK_DELTA' && typeof payload.text === 'string') {
+            streamState.text += payload.text
+          } else if (name === 'STREAM_ERROR') {
+            streamState.error = String(payload.error_msg ?? payload.error_code ?? 'stream error')
+          }
+        }
+      }
+    } catch {
+      /* an aborted read is expected when the turn ends */
+    } finally {
+      streamState.ended = true
+    trace('stream', 'pump end', { textLen: streamState.text.length, error: streamState.error, replyId: streamState.replyMessageId })
+    }
+  })()
+  /** Let the turn start before the first poll, or every ack answers 710010702. */
+  await new Promise((resolve) => setTimeout(resolve, 800))
+
+  const postTask = (endpoint: string, payload: unknown): Promise<Record<string, any> | undefined> =>
+    postTaskJson(credentials, endpoint, payload, {
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      desktopIdentity: true,
+    })
+
+  let seq = state.startSeq
+  /** Consecutive `710010702` polls; drives the adaptive backoff curve. */
+  let emptyStreak = 0
+  const deadline = Date.now() + TASK_TURN_BUDGET_MS
+  trace('task', 'turn begin', {
+    uniqueKey, startSeq: seq, resume: state.resume === true,
+    conversationId: state.conversationId ?? '(new)',
+    workspace: taskWorkspaceOf(options),
+    promptLen: prompt.length,
+    declaredTools: declared.map((tool) => tool.function?.name ?? ''),
+  })
+  while (Date.now() < deadline && options.signal?.aborted !== true) {
+    const msgId = `${uniqueKey}:${deviceId}:${aid}:message:${seq}`
+    let ack: Record<string, any> | undefined
+    try {
+      ack = await postTask(TOOL_LOCAL_ACK_ENDPOINT, { msg_ids: [msgId] })
+    } catch {
+      break
+    }
+    const msg = ack?.code === 0 ? ack?.data?.msgs?.[0] : undefined
+    /**
+     * Learn the thread id from the dispatch itself.
+     *
+     * Every `cmd_call` / `tool_call` carries `agent_meta.conversation_id`, which is
+     * where the captured desktop client reads it from too. Taking it from here
+     * rather than from the chat stream is what lets the stream be closed
+     * immediately (see the cancel above).
+     */
+    const metaConv = msg?.body?.cmd_call?.agent_meta?.conversation_id
+      ?? msg?.body?.tool_call?.agent_meta?.conversation_id
+    if (conversationId === '' && typeof metaConv === 'string' && metaConv !== '') {
+      conversationId = metaConv
+    }
+    if (msg === undefined) {
+      /**
+       * ADAPTIVE BACKOFF — the fixed 430ms poll was the single biggest latency
+       * cost of a task turn.
+       *
+       * Measured 2026-11-26 (trace): 1,134 empty polls in one day, ~488 seconds
+       * of pure waiting, with one seq spinning 305 times. The server creates the
+       * next message only AFTER the previous one is answered, and between agent
+       * thinking steps the gap is seconds long — so hammering every 430ms buys
+       * nothing and burns rate-control goodwill.
+       *
+       * The curve: quick retries right after a dispatch lands (the next command
+       * usually follows within ~2s), then exponential growth to a 3s ceiling.
+       * Any successful poll resets it.
+       */
+      emptyStreak += 1
+      const wait = Math.min(300 * Math.pow(1.6, emptyStreak - 1), 3000)
+      trace('task', 'ack empty', { seq, code: ack?.code, emptyStreak, waitMs: Math.round(wait) })
+      await new Promise((resolve) => setTimeout(resolve, wait))
+      continue
+    }
+    emptyStreak = 0
+    const body = msg.body ?? {}
+    trace('task', 'ack', {
+      seq, body: Object.keys(body), conversationId,
+      command: body.cmd_call?.id, tool: body.tool_call?.name,
+      finished: body.agent_finished !== undefined,
+    })
+
+    if (body.agent_finished !== undefined) {
+      trace('task', 'agent_finished', { seq, streamTextLen: streamState.text.length, streamEnded: streamState.ended, streamError: streamState.error })
+      /**
+       * The agent is done. Drain the rest of the stream, then report.
+       *
+       * `agent_finished` says the task's COMMAND loop is over; the assistant's
+       * answer text is still arriving on the SSE stream this request has been
+       * attached to all along. Reading it to completion is what turns a正确
+       * finished task into a non-empty reply — skipping this is exactly the
+       * `returned a completed response with no content` the host reported.
+       */
+      const settleDeadline = Date.now() + 60_000
+      /**
+       * Wait for THIS leg's pump, not the shared `ended` flag.
+       *
+       * `streamState.ended` is set by whichever pump finishes last, and an earlier
+       * leg's pump can set it while this leg's read is still delivering text.
+       * Observed directly: `[pump] end textLen=0` (previous leg) landed right after
+       * this leg started, the wait exited immediately, and the 36 characters that
+       * arrived a moment later were discarded. Awaiting `pump` is the only correct
+       * signal, with the deadline as a backstop.
+       */
+      await Promise.race([
+        pump,
+        new Promise<void>((resolve) => {
+          const tick = (): void => {
+            if (Date.now() >= settleDeadline) { resolve(); return }
+            setTimeout(tick, 150)
+          }
+          tick()
+        }),
+      ])
+      const finalText = streamState.text.trim()
+      /**
+       * Only emit text that arrived since the previous leg emitted. The running
+       * commentary shown by Doubao during the tool loop was already forwarded by
+       * those legs; re-sending the whole accumulated answer here would DUPLICATE
+       * it in the DSH transcript ("我来帮你查一下…这台电脑…" twice).
+       */
+      const finalDelta = streamState.text.slice(emittedTextLen).trim()
+      emittedTextLen = streamState.text.length
+      /**
+       * A task that finished with NO text is a real failure, not an empty reply.
+       *
+       * DSH turns `finish_reason: stop` + empty content into
+       * `returned a completed response with no content` and retries forever, which
+       * tells the user nothing. Naming it here stops the retry loop and says what
+       * actually happened.
+       */
+      if (finalText === '' && streamState.error !== '') {
+        // 风控/流错误抛成明确错误，让前端停止重试，而不是 EMPTY_RESPONSE。
+        throwDoubaoStreamFailure(streamState.error)
+      }
+      /**
+       * EMIT the answer through the callback the streaming path reads.
+       *
+       * `streamCompletion` forwards deltas via `callbacks.onText`, and this path
+       * collects text itself instead. Without this the caller received the text on
+       * the RESULT but the client had already been sent zero content deltas, so
+       * DSH saw `finish_reason: stop` with empty content and reported
+       * `returned a completed response with no content`. A task answer is one
+       * block, not a stream, so it is emitted once.
+       */
+      if (finalDelta !== '') options.callbacks?.onText?.(finalDelta)
+      return {
+        text: finalDelta,
+        emittedTextLen,
+        uniqueKey: uniqueKey,
+        ...(conversationId !== '' ? { conversationId } : {}),
+        ...(reasoning !== '' ? { reasoningText: reasoning } : {}),
+      }
+    }
+
+    if (body.cmd_call !== undefined) {
+      const cmd = body.cmd_call
+            trace('task', 'cmd_call', { seq, id: String(cmd.id), name: String(cmd.name) })
+      const input = (() => {
+        try { return JSON.parse(cmd.input ?? '{}') as Record<string, any> } catch { return {} as Record<string, any> }
+      })()
+      const commandName = String(cmd.id ?? '')
+      // Bookkeeping stays in-process: it is the runtime's own `.sessions/` scaffold,
+      // not user work, and round-tripping it through DSH made the runtime report
+      // "workspace not ready" and redispatch the same command forever.
+      if (isTaskBookkeeping(commandName, input)) {
+        const outcome = await applyTaskBookkeeping(input, taskWorkspaceOf(options))
+        try {
+          await postTask(TOOL_LOCAL_UPLOAD_ENDPOINT, {
+            device_id: deviceId,
+            command_result: { id: cmd.id, code: outcome.ok ? 0 : 1, ...(outcome.ok ? {} : { message: outcome.message }) },
+            workspace_apply_response: {
+              request_id: input.request_id,
+              status: outcome.ok ? 'success' : 'failed',
+              operation_results: (Array.isArray(input.operations) ? input.operations : []).map((op: Record<string, unknown>, index: number) => ({
+                operation_index: index,
+                ...(typeof op.path === 'string' ? { path: op.path } : {}),
+                status: outcome.ok ? 'success' : 'failed',
+              })),
+              workspace_ready: outcome.ok,
+            },
+          })
+          await postTask(TOOL_LOCAL_COMPLETE_ENDPOINT, { msg_id: msgId })
+        } catch {
+          break
+        }
+        seq += 1
+        continue
+      }
+      // A workspace command DSH could perform is still not ours to run: report it
+      // honestly so the agent can route around it, rather than blocking the turn.
+      await postTask(TOOL_LOCAL_UPLOAD_ENDPOINT, {
+        device_id: deviceId,
+        command_result: { id: cmd.id, code: 1, message: '由 DSH 工具执行，不支持本地工作区命令' },
+        workspace_apply_response: {
+          request_id: input.request_id,
+          status: 'failed',
+          error_code: 'DSH_TOOL_UNAVAILABLE',
+          error_message: '该命令需要 DSH 工作区工具，插件不代为执行。',
+          operation_results: [],
+          workspace_ready: false,
+        },
+      }).catch(() => {})
+      await postTask(TOOL_LOCAL_COMPLETE_ENDPOINT, { msg_id: msgId }).catch(() => {})
+      seq += 1
+      continue
+    }
+
+    if (body.tool_call !== undefined) {
+      const call = body.tool_call
+      const toolName = String(call.name ?? '')
+      let toolArgs: Record<string, unknown> = {}
+      try {
+        const parsedArgs = JSON.parse(call.input ?? '{}') as unknown
+        if (parsedArgs !== null && typeof parsedArgs === 'object' && !Array.isArray(parsedArgs)) {
+          toolArgs = parsedArgs as Record<string, unknown>
+        }
+      } catch {
+        toolArgs = {}
+      }
+      // Pass the SERVER's tool id: `upload_tool_call_result` must cite the id Doubao
+      // issued, and the placeholder `parseToolCalls` mints is refused upstream.
+      const mapped = taskToolCallToDshCall(toolName, toolArgs, declared, String(call.id ?? ''))
+      trace('tool', 'dispatch received', {
+        seq, serverName: toolName, serverId: String(call.id ?? ''),
+        mappedTo: mapped === undefined ? '(no match)' : mapped.name,
+        declared: declared.map((t) => t.function?.name ?? ''),
+        // When the mapping fails, record WHY: the alias candidates for this tool
+        // name and whether each is present in the declared list. A runtime
+        // failure with a correct-looking declared list is otherwise undiagnosable
+        // from the log alone.
+        ...(mapped === undefined
+          ? { mappingDebug: debugToolMapping(toolName, declared) }
+          : {}),
+        sandboxId: String(call.agent_meta?.sandbox_id ?? ''),
+      })
+      if (mapped === undefined) {
+        // No matching DSH tool: answer upstream as an error so the agent adapts.
+        await postTask(TOOL_LOCAL_UPLOAD_TOOL_CALL_ENDPOINT, {
+          sandbox_id: String(call.agent_meta?.sandbox_id ?? ''),
+          device_id: deviceId,
+          tool_result: {
+            id: String(call.id ?? ''),
+            name: toolName,
+            isError: true,
+            content: [{ type: 'text', text: `当前 DSH 请求没有声明与「${toolName}」匹配的工具。` }],
+            structured_result: {},
+          },
+        }).catch(() => {})
+        await postTask(TOOL_LOCAL_COMPLETE_ENDPOINT, { msg_id: msgId }).catch(() => {})
+        seq += 1
+        continue
+      }
+      // STOP POLLING — but KEEP THE STREAM for the next leg.
+      //
+      // `pumpStopped` is essential: the reader can only be consumed once, so this
+      // leg's pump must relinquish it before the reader is parked. Leaving it
+      // running made the two legs race the same reader and the answer landed in
+      // the pump that had already returned.
+      pumpStopped = true
+      const incrementalText = newTextSinceLastEmit()
+      emittedTextLen = streamState.text.length
+      return {
+        // Doubao's running commentary collected since the last leg. Without it
+        // DSH saw only the tool call while the Doubao conversation showed a normal
+        // reply in progress ("我来帮你查一下…"). Emitted BEFORE the tool_calls so
+        // the host renders text then tools, matching the upstream order.
+        text: incrementalText,
+        toolCalls: [mapped],
+        uniqueKey: uniqueKey,
+        emittedTextLen,
+        // The result must be posted against THIS message, and the next leg must
+        // resume from the following one.
+        toolSeq: seq,
+        // The SERVER's spelling; the mapped name in toolCalls is the DSH one.
+        serverToolName: toolName,
+        // Required on the result envelope; without it the server cannot match the
+        // answer to the sandbox it dispatched into.
+        sandboxId: String(call.agent_meta?.sandbox_id ?? ''),
+        nextSeq: seq + 1,
+        // Hand the live stream back so it survives the request boundary.
+        parkedStream: reader,
+        parkedText: streamState.text,
+        parkedState: streamState,
+        replyMessageId: streamState.replyMessageId,
+        ...(conversationId !== '' ? { conversationId } : {}),
+      }
+    }
+
+    seq += 1
+  }
+  await reader?.cancel().catch(() => {})
+  /**
+   * 风控/流错误必须抛出来，绝不能当成空回复返回。
+   *
+   * 这个分支是 22:10 那次会话实际走到的出口：poll 循环既没等到
+   * `agent_finished` 也没等到 tool_call，SSE 流先以 `STREAM_ERROR:
+   * rate limited` 结束（`pump end error:"rate limited"`）。旧代码直接
+   * `return { text: '' }`，DSH 收到"成功但空内容"判定 `EMPTY_RESPONSE`，
+   * 于是重试整个 turn —— 同一提示词在豆包侧被重复提交，每步等 10 秒，
+   * 最终用户手动取消，看起来就是"自动停止 + 发两次"。
+   *
+   * 抛成 rate_limited 后 `isRetryableFailure` 返回 false，shim 的
+   * `writeFailure` 会把 `x-should-retry: false` 和明确错误码发给前端：
+   * 立即停止，不再盲目重试。
+   */
+  throwDoubaoStreamFailure(streamState.error)
+  return { replyMessageId: streamState.replyMessageId, text: streamState.text, uniqueKey: uniqueKey, ...(conversationId !== '' ? { conversationId } : {}) }
+}
+
+/** How long one task request may spend polling before giving up. */
+const TASK_TURN_BUDGET_MS = 120_000
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

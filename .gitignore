@@ -24,6 +24,10 @@ coverage/
 # 本机运行时由 doubao_imagemodels.py --sync 生成，不入库
 image-models.json
 
+# 「工作任务」 运行时在声明的工作区里写的会话目录（trajectory / board / memory）。
+# 这是本机执行产物，每次任务都会生成，绝不入库。
+.sessions/
+
 # 本地调试脚本
 exp_task.js
 

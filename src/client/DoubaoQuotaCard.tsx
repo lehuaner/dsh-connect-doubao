@@ -21,30 +21,40 @@
  *
  * @module dsh-connect-doubao/client-card
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ReactElement } from 'react'
+import { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactElement, ReactNode } from 'react'
 import {
   DOUBAO_CATALOG_PATH,
   DOUBAO_ENABLED_MODELS_FIELD,
   DOUBAO_QUOTA_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
+  DOUBAO_ACCOUNTS_PATH,
   DOUBAO_STATS_PATH,
+  DOUBAO_CHECKIN_PATH,
   classifyQuotaView,
   clampPercent,
   enabledModelIdsOf,
   DOUBAO_TOOL_EMULATION_FIELD,
+  DOUBAO_CONTEXT_LIMITS_FIELD,
   toolEmulationOf,
+  contextLimitsOf,
+  DOUBAO_DEFAULT_CONTEXT_WINDOW,
+  formatContextLimit,
+  parseContextLimitInput,
+  rateMultiplierOf,
   formatCountdown,
   formatCompactTokens,
 } from './contract.ts'
 import type {
   DoubaoAccountState,
+  DoubaoAccountsView,
   DoubaoAuthView,
   DoubaoCatalogView,
   DoubaoModelEntry,
   DoubaoQuotaView,
   DoubaoStatsView,
+  DoubaoCheckinView,
 } from './contract.ts'
 import type { DoubaoCardKey, Translate } from './locales.ts'
 import { DOUBAO_CARD_CSS } from './styles.ts'
@@ -197,6 +207,45 @@ async function resetStatsRequest(): Promise<DoubaoStatsView | undefined> {
   return (await response.json()) as DoubaoStatsView
 }
 
+/** GET the account list. Never throws — an older host may not serve this route. */
+async function fetchAccounts(): Promise<DoubaoAccountsView | undefined> {
+  try {
+    const response = await fetch(DOUBAO_ACCOUNTS_PATH, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { accept: 'application/json' },
+    })
+    if (!response.ok) return undefined
+    const view = (await response.json()) as DoubaoAccountsView
+    if (view === null || typeof view !== 'object' || !Array.isArray(view.accounts)) return undefined
+    return view
+  } catch {
+    return undefined
+  }
+}
+
+/** POST one account action. The route always answers 200 with a view. */
+async function postAccountAction(body: Record<string, unknown>): Promise<DoubaoAccountsView> {
+  const response = await fetch(DOUBAO_ACCOUNTS_PATH, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', accept: 'application/json', ...WRITE_HEADERS },
+    body: JSON.stringify(body),
+  })
+  const detail = await response.json().catch(
+    () => ({ error: `HTTP ${String(response.status)}` }),
+  ) as DoubaoAccountsView & { error?: unknown }
+  if (!response.ok || detail.ok !== true) {
+    throw new Error(String(detail.error ?? `HTTP ${String(response.status)}`))
+  }
+  return detail
+}
+
+function formatAccountSavedAt(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '—'
+  return new Date(ms).toLocaleDateString()
+}
+
 function formatLatencyMs(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return '--'
   if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`
@@ -321,6 +370,60 @@ function tierLabel(tier: number, t: T): string | undefined {
   return undefined
 }
 
+/**
+ * Error boundary around the card.
+ *
+ * WHY THIS EXISTS. The card is mounted into the HOST's settings section, which
+ * has no boundary of its own: any render error inside the card unmounts the
+ * whole settings tree and the user sees a blank page with no way back
+ * (observed 2026-12-01: typing one digit into a context input blanked the
+ * settings UI). A boundary here converts that into a visible, copyable message
+ * and keeps the rest of the settings page alive.
+ */
+interface CardBoundaryState { error: Error | null }
+
+class CardErrorBoundary extends Component<{ children: ReactNode; t: Translate }, CardBoundaryState> {
+  override state: CardBoundaryState = { error: null }
+
+  static getDerivedStateFromError(error: Error): CardBoundaryState {
+    return { error }
+  }
+
+  override componentDidCatch(error: Error): void {
+    console.error('[dsh-connect-doubao] card render failed:', error)
+  }
+
+  override render(): ReactNode {
+    const { error } = this.state
+    if (error === null) return this.props.children
+    return (
+      <div className="dbq-card">
+        <div className="dbq-head">
+          <span className="dbq-title">{this.props.t('card.title')}</span>
+          <span className="dbq-sub">{this.props.t('card.subtitle')}</span>
+        </div>
+        <div className="dbq-section">
+          <div className="dbq-note">
+            卡片渲染出错（已隔离，其他设置不受影响）。请把下面的信息反馈给插件作者：
+          </div>
+          <pre className="dbq-error" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 11 }}>
+            {String(error?.stack ?? error?.message ?? error)}
+          </pre>
+        </div>
+      </div>
+    )
+  }
+}
+
+/** Public entry: the boundary wrapper the host mounts. */
+export function DoubaoQuotaCardSafe(props: DoubaoCardProps): ReactElement {
+  return (
+    <CardErrorBoundary t={props.t ?? ((key: string) => key) as unknown as Translate}>
+      <DoubaoQuotaCard {...props} />
+    </CardErrorBoundary>
+  )
+}
+
 export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const t = (props.t ?? fallbackT) as T
   const scope = props.settingsScope
@@ -352,7 +455,11 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   const scopedValue = useMemo(() => {
     if (scope === undefined) return undefined
     try {
-      return scope.getSnapshot().value
+      // The host snapshot can be null (observed 2026-12-02: the settings
+      // slot crashed with `Cannot read properties of null (reading 'value')`,
+      // blanking the section). Guard the SNAPSHOT, not just `scope`.
+      const snapshot = scope.getSnapshot()
+      return snapshot === null || snapshot === undefined ? undefined : snapshot.value
     } catch {
       return undefined
     }
@@ -667,6 +774,29 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
    */
   const toolsOn = toolEmulationOf(configured)
   const [toolsError, setToolsError] = useState<string | null>(null)
+
+  /** Per-model context-window overrides as persisted by the plugin file. */
+  const limits = contextLimitsOf(configured)
+  /**
+   * In-progress edits for the context inputs, by model id.
+   *
+   * The input shows the EFFECTIVE window (override, else the built-in default)
+   * so the user always sees a number; keystrokes land in the draft and a single
+   * write happens on blur (or Enter). Clearing the field restores the default.
+   */
+  const [limitDrafts, setLimitDrafts] = useState<Record<string, string>>({})
+  const effectiveLimitOf = (modelId: string): number =>
+    limits[modelId] ?? DOUBAO_DEFAULT_CONTEXT_WINDOW
+  const commitContextLimit = (modelId: string): void => {
+    const draft = limitDrafts[modelId]
+    if (draft === undefined) return
+    setLimitDrafts((current) => {
+      const next = { ...current }
+      delete next[modelId]
+      return next
+    })
+    void onSaveContextLimit(modelId, draft)
+  }
   const onToggleTools = useCallback(async (next: boolean): Promise<void> => {
     setToolsError(null)
     try {
@@ -681,6 +811,43 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     }
   }, [persistField, t])
 
+  /**
+   * Save one model's context-window limit.
+   *
+   * Same read-back discipline as the tools toggle: the save route returns the
+   * file's post-write state, so a committed value that disagrees with what was
+   * submitted is reported rather than silently reverted.
+   */
+  const [limitError, setLimitError] = useState<string | null>(null)
+  const [limitBusy, setLimitBusy] = useState(false)
+  const onSaveContextLimit = useCallback(async (modelId: string, raw: string): Promise<void> => {
+    setLimitError(null)
+    const trimmed = raw.trim()
+    // Empty clears the override back to the built-in default.
+    const tokens = trimmed === '' ? undefined : parseContextLimitInput(trimmed)
+    if (trimmed !== '' && tokens === undefined) {
+      setLimitError(`${t('models.contextInvalid')}（${modelId}）`)
+      return
+    }
+    setLimitBusy(true)
+    try {
+      const nextLimits: Record<string, number> = { ...contextLimitsOf(configured) }
+      if (tokens === undefined) delete nextLimits[modelId]
+      else nextLimits[modelId] = tokens
+      const committed = contextLimitsOf(await persistField(DOUBAO_CONTEXT_LIMITS_FIELD, nextLimits))
+      const landed = tokens === undefined
+        ? !(modelId in committed)
+        : committed[modelId] === tokens
+      if (!landed) {
+        setLimitError(`${t('models.contextSaveFailed')}：${t('models.saveFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' })}`)
+      }
+    } catch (error: unknown) {
+      setLimitError(t('models.contextSaveFailed') + '：' + ((error as Error)?.message ?? 'unknown error'))
+    } finally {
+      setLimitBusy(false)
+    }
+  }, [persistField, t, configured])
+
   // ---- session ----------------------------------------------------------
   /**
    * The session, read from its own route.
@@ -689,10 +856,120 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
    * a setting. The route reads the sealed session itself, so it is the only
    * honest source for "signed in / expires in N days".
    */
+
+  // ---- daily check-in --------------------------------------------------
+  const [checkin, setCheckin] = useState<DoubaoCheckinView | undefined>(undefined)
+  const [checkinBusy, setCheckinBusy] = useState(false)
+  const [checkinError, setCheckinError] = useState<string | null>(null)
   const [auth, setAuth] = useState<DoubaoAuthView | undefined>(undefined)
   const [authLoading, setAuthLoading] = useState(true)
   const [authBusy, setAuthBusy] = useState(false)
   const [authError, setAuthError] = useState<string | null>(null)
+
+  // ---- account management ---------------------------------------------
+  const [accounts, setAccounts] = useState<DoubaoAccountsView | undefined>(undefined)
+  const [accountsBusy, setAccountsBusy] = useState<'add' | 'switch' | 'remove' | 'rename' | null>(null)
+  const [accountsError, setAccountsError] = useState<string | null>(null)
+  /** Account currently being renamed inline, with its in-progress label. */
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editLabel, setEditLabel] = useState('')
+  /** Account awaiting an inline delete confirmation (no native window.confirm). */
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null)
+
+  /** Re-read quota, auth and account lists after any account change. */
+  const refreshAfterAccountChange = useCallback(async (): Promise<void> => {
+    const [acc, authView] = await Promise.allSettled([fetchAccounts(), (async () => {
+      const response = await fetch(DOUBAO_AUTH_PATH, { headers: { accept: 'application/json' } })
+      return response.ok ? await response.json() as DoubaoAuthView : undefined
+    })()])
+    if (acc.status === 'fulfilled' && acc.value !== undefined) setAccounts(acc.value)
+    if (authView.status === 'fulfilled' && authView.value !== undefined) setAuth(authView.value)
+    void onRefresh()
+  }, [onRefresh])
+
+  const loadAccounts = useCallback(async (): Promise<void> => {
+    const view = await fetchAccounts()
+    if (view !== undefined) setAccounts(view)
+  }, [])
+
+  useEffect(() => { void loadAccounts() }, [loadAccounts])
+
+  const onAddAccount = useCallback(async (): Promise<void> => {
+    setAccountsError(null)
+    setAccountsBusy('add')
+    try {
+      const view = await postAccountAction({ action: 'add' })
+      setAccounts(view)
+      if (view.error !== null) {
+        setAccountsError(t('accounts.addFailed', { reason: view.error }))
+      } else {
+        void refreshAfterAccountChange()
+      }
+    } catch (error: unknown) {
+      setAccountsError(t('accounts.addFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    } finally {
+      setAccountsBusy(null)
+    }
+  }, [refreshAfterAccountChange, t])
+
+  const onSwitchAccount = useCallback(async (id: string): Promise<void> => {
+    setAccountsError(null)
+    setAccountsBusy('switch')
+    try {
+      const view = await postAccountAction({ action: 'switch', id })
+      setAccounts(view)
+      if (view.error !== null) setAccountsError(t('accounts.actionFailed', { reason: view.error }))
+      else void refreshAfterAccountChange()
+    } catch (error: unknown) {
+      setAccountsError(t('accounts.actionFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    } finally {
+      setAccountsBusy(null)
+    }
+  }, [refreshAfterAccountChange, t])
+
+  const onRemoveAccount = useCallback(async (id: string): Promise<void> => {
+    setAccountsError(null)
+    setAccountsBusy('remove')
+    try {
+      const view = await postAccountAction({ action: 'remove', id })
+      setAccounts(view)
+      setConfirmRemoveId(null)
+      if (view.error !== null) setAccountsError(t('accounts.actionFailed', { reason: view.error }))
+      else void refreshAfterAccountChange()
+    } catch (error: unknown) {
+      setAccountsError(t('accounts.actionFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    } finally {
+      setAccountsBusy(null)
+    }
+  }, [refreshAfterAccountChange, t])
+
+  /**
+   * Commit an inline rename. The label comes from the card's own input, never
+   * from a native `window.prompt` — Electron's renderer suppresses those dialogs,
+   * which is why the old button did nothing at all.
+   */
+  const onRenameAccount = useCallback(async (id: string, label: string): Promise<void> => {
+    const next = label.trim()
+    if (next === '') {
+      setAccountsError(t('accounts.actionFailed', { reason: t('accounts.renamePrompt') }))
+      return
+    }
+    setAccountsError(null)
+    setAccountsBusy('rename')
+    try {
+      const view = await postAccountAction({ action: 'rename', id, label: next })
+      setAccounts(view)
+      if (view.error !== null) {
+        setAccountsError(t('accounts.actionFailed', { reason: view.error }))
+      } else {
+        setEditingId(null)
+      }
+    } catch (error: unknown) {
+      setAccountsError(t('accounts.actionFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    } finally {
+      setAccountsBusy(null)
+    }
+  }, [t])
 
   const loadAuth = useCallback(async (): Promise<void> => {
     try {
@@ -711,6 +988,43 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
   }, [])
 
   useEffect(() => { void loadAuth() }, [loadAuth])
+
+  const loadCheckin = useCallback(async (): Promise<void> => {
+    try {
+      const response = await fetch(DOUBAO_CHECKIN_PATH, { headers: { accept: 'application/json' } })
+      if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
+      setCheckin(await response.json() as DoubaoCheckinView)
+      setCheckinError(null)
+    } catch (error: unknown) {
+      setCheckinError((error as Error)?.message ?? 'unknown error')
+    }
+  }, [])
+
+  useEffect(() => { void loadCheckin() }, [loadCheckin])
+
+  /** Run today's check-in. The route is a no-op when today is already recorded. */
+  const onCheckin = useCallback(async (): Promise<void> => {
+    setCheckinBusy(true)
+    setCheckinError(null)
+    try {
+      const response = await fetch(DOUBAO_CHECKIN_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
+        body: JSON.stringify({ action: 'checkin' }),
+      })
+      const detail = await response.json().catch(
+        () => ({ error: `HTTP ${String(response.status)}` }),
+      ) as DoubaoCheckinView & { error?: unknown }
+      if (!response.ok || detail.ok !== true) {
+        throw new Error(String(detail.error ?? `HTTP ${String(response.status)}`))
+      }
+      setCheckin(detail)
+    } catch (error: unknown) {
+      setCheckinError((error as Error)?.message ?? 'unknown error')
+    } finally {
+      setCheckinBusy(false)
+    }
+  }, [])
 
   const postAuth = useCallback(async (): Promise<DoubaoAuthView> => {
     const response = await fetch(DOUBAO_AUTH_PATH, {
@@ -799,15 +1113,15 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
           them — an empty greyed row for a window that no longer exists
           is noise, not information.
         */}
-        {quota?.windows.package !== null && quota?.windows.package !== undefined && (
+        {quota?.windows?.package !== null && quota?.windows?.package !== undefined && (
           <QuotaBar
             label={t('quota.package')}
-            usedPercent={quota.windows.package.usedPercent}
-            resetsInMs={quota.windows.package.resetsInMs}
-            resetsAt={quota.windows.package.resetsAt}
-            startsOnUse={quota.windows.package.startsOnUse}
-            usedAmount={quota.windows.package.usedAmount}
-            totalAmount={quota.windows.package.totalAmount}
+            usedPercent={quota.windows?.package?.usedPercent}
+            resetsInMs={quota.windows?.package?.resetsInMs}
+            resetsAt={quota.windows?.package?.resetsAt}
+            startsOnUse={quota.windows?.package?.startsOnUse}
+            usedAmount={quota.windows?.package?.usedAmount}
+            totalAmount={quota.windows?.package?.totalAmount}
             t={t}
             now={now}
           />
@@ -827,28 +1141,28 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
           />
         ))}
         {/* Retired windows: only an older payload still reports these. */}
-        {quota?.windows.fiveHour !== null && quota?.windows.fiveHour !== undefined && (
+        {quota?.windows?.fiveHour !== null && quota?.windows?.fiveHour !== undefined && (
           <QuotaBar
             label={t('quota.fiveHour')}
-            usedPercent={quota.windows.fiveHour.usedPercent}
-            resetsInMs={quota.windows.fiveHour.resetsInMs}
-            resetsAt={quota.windows.fiveHour.resetsAt}
-            startsOnUse={quota.windows.fiveHour.startsOnUse}
-            usedAmount={quota.windows.fiveHour.usedAmount}
-            totalAmount={quota.windows.fiveHour.totalAmount}
+            usedPercent={quota.windows?.fiveHour?.usedPercent}
+            resetsInMs={quota.windows?.fiveHour?.resetsInMs}
+            resetsAt={quota.windows?.fiveHour?.resetsAt}
+            startsOnUse={quota.windows?.fiveHour?.startsOnUse}
+            usedAmount={quota.windows?.fiveHour?.usedAmount}
+            totalAmount={quota.windows?.fiveHour?.totalAmount}
             t={t}
             now={now}
           />
         )}
-        {quota?.windows.weekly !== null && quota?.windows.weekly !== undefined && (
+        {quota?.windows?.weekly !== null && quota?.windows?.weekly !== undefined && (
           <QuotaBar
             label={t('quota.weekly')}
-            usedPercent={quota.windows.weekly.usedPercent}
-            resetsInMs={quota.windows.weekly.resetsInMs}
-            resetsAt={quota.windows.weekly.resetsAt}
-            startsOnUse={quota.windows.weekly.startsOnUse}
-            usedAmount={quota.windows.weekly.usedAmount}
-            totalAmount={quota.windows.weekly.totalAmount}
+            usedPercent={quota.windows?.weekly?.usedPercent}
+            resetsInMs={quota.windows?.weekly?.resetsInMs}
+            resetsAt={quota.windows?.weekly?.resetsAt}
+            startsOnUse={quota.windows?.weekly?.startsOnUse}
+            usedAmount={quota.windows?.weekly?.usedAmount}
+            totalAmount={quota.windows?.weekly?.totalAmount}
             t={t}
             now={now}
           />
@@ -1007,6 +1321,126 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         {authError !== null && <span className="dbq-error">{authError}</span>}
       </div>
 
+      {/* ---- account management ---------------------------------------- */}
+      <div className="dbq-section">
+        <div className="dbq-section-title">
+          <span>{t('accounts.title')}</span>
+          <span className="dbq-count">{t('accounts.count', { count: accounts?.accounts.length ?? 0 })}</span>
+        </div>
+        <div className="dbq-note">{t('accounts.note')}</div>
+        {accounts !== undefined && accounts.accounts.length === 0 && (
+          <div className="dbq-note">{t('accounts.empty')}</div>
+        )}
+        <div className="dbq-accounts">
+          {(accounts?.accounts ?? []).map((entry) => {
+            const active = entry.id === accounts?.activeId
+            const busy = accountsBusy !== null
+            return (
+              <div key={entry.id} className={`dbq-account${active ? ' dbq-account-active' : ''}`}>
+                <div className="dbq-account-body">
+                  <span className="dbq-account-name">
+                    {editingId === entry.id ? (
+                      <input
+                        type="text"
+                        className="dbq-account-input"
+                        value={editLabel}
+                        autoFocus
+                        maxLength={80}
+                        aria-label={t('accounts.renamePrompt')}
+                        onChange={event => setEditLabel(event.currentTarget.value)}
+                        onKeyDown={event => {
+                          if (event.key === 'Enter') void onRenameAccount(entry.id, editLabel)
+                          if (event.key === 'Escape') setEditingId(null)
+                        }}
+                      />
+                    ) : (
+                      <span className="dbq-account-label">{entry.label}</span>
+                    )}
+                    {active && <span className="dbq-account-active-tag">{t('accounts.active')}</span>}
+                  </span>
+                  <span className="dbq-account-saved">{t('accounts.savedAt', { time: formatAccountSavedAt(entry.savedAt) })}</span>
+                  {confirmRemoveId === entry.id && (
+                    <span className="dbq-account-confirm">{t('accounts.removeConfirm', { label: entry.label })}</span>
+                  )}
+                </div>
+                <div className="dbq-account-actions">
+                  {editingId === entry.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="dbq-btn dbq-primary"
+                        onClick={() => void onRenameAccount(entry.id, editLabel)}
+                        disabled={busy || editLabel.trim() === ''}
+                      >
+                        {accountsBusy === 'rename' ? t('models.saving') : t('models.save')}
+                      </button>
+                      <button type="button" className="dbq-btn" onClick={() => setEditingId(null)} disabled={busy}>
+                        {t('models.discard')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="dbq-btn"
+                      onClick={() => { setEditingId(entry.id); setEditLabel(entry.label); setAccountsError(null) }}
+                      disabled={busy}
+                    >
+                      {t('accounts.rename')}
+                    </button>
+                  )}
+                  {!active && (
+                    <button
+                      type="button"
+                      className="dbq-btn"
+                      onClick={() => void onSwitchAccount(entry.id)}
+                      disabled={busy}
+                    >
+                      {accountsBusy === 'switch' ? t('accounts.switching') : t('accounts.switch')}
+                    </button>
+                  )}
+                  {confirmRemoveId === entry.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="dbq-btn dbq-btn-danger"
+                        onClick={() => void onRemoveAccount(entry.id)}
+                        disabled={busy}
+                      >
+                        {accountsBusy === 'remove' ? t('accounts.removing') : t('accounts.remove')}
+                      </button>
+                      <button type="button" className="dbq-btn" onClick={() => setConfirmRemoveId(null)} disabled={busy}>
+                        {t('models.discard')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="dbq-btn dbq-btn-danger"
+                      onClick={() => { setConfirmRemoveId(entry.id); setAccountsError(null) }}
+                      disabled={busy}
+                      title={(accounts?.accounts.length ?? 0) <= 1 ? t('accounts.lastOne') : undefined}
+                    >
+                      {t('accounts.remove')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+        <div className="dbq-actions">
+          <button
+            type="button"
+            className="dbq-btn dbq-primary"
+            onClick={() => void onAddAccount()}
+            disabled={accountsBusy !== null}
+          >
+            {accountsBusy === 'add' ? t('accounts.adding') : t('accounts.add')}
+          </button>
+        </div>
+        {accountsError !== null && <span className="dbq-error">{accountsError}</span>}
+      </div>
+
       {/* ---- model checklist ---- */}
       <div className="dbq-section">
         <div className="dbq-section-title">
@@ -1030,13 +1464,15 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
 
         <div className="dbq-models">
           {models.map(model => (
-            <label key={model.id} className="dbq-model">
-              <input
-                type="checkbox"
-                checked={draft?.has(model.id) ?? false}
-                disabled={!canWrite || draft === undefined}
-                onChange={() => toggle(model.id)}
-              />
+            <div key={model.id} className="dbq-model">
+              <label className="dbq-model-check">
+                <input
+                  type="checkbox"
+                  checked={draft?.has(model.id) ?? false}
+                  disabled={!canWrite || draft === undefined}
+                  onChange={() => toggle(model.id)}
+                />
+              </label>
               <span className="dbq-model-main">
                 <span className="dbq-model-name">
                   <span>{model.name}</span>
@@ -1045,10 +1481,37 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
                       ("限时优惠 0.01x") is styled apart so a temporary promo
                       cannot be read as the standing price. */}
                   {model.rate !== null && (
-                    <span className={model.rate.kind === 'promo' ? 'dbq-rate dbq-rate-promo' : 'dbq-rate'}>
-                      {model.rate.text}
+                    <span
+                      className={model.rate.kind === 'promo' ? 'dbq-rate dbq-rate-promo' : 'dbq-rate'}
+                      title={model.rate.text}
+                    >
+                      {rateMultiplierOf(model.rate)}
                     </span>
                   )}
+                </span>
+                {/* Per-model context-window override. Shows the EFFECTIVE window (the built-in
+                    default when no override exists) so the number is always visible;
+                    edits land in a draft and are written through the plugin's own save
+                    route on blur — the host settings path cannot see this plugin. */}
+                {/* The value is read BEFORE the state updater runs: the updater
+                    is deferred, and React clears `currentTarget` on the pooled
+                    event by then — `null.value` is exactly the crash that blanked
+                    the settings page on one keystroke (2026-12-02). */}
+                <span className="dbq-context">
+                  <input
+                    type="text"
+                    min={1000}
+                    title={t('models.contextNote')}
+                    value={limitDrafts[model.id] ?? formatContextLimit(effectiveLimitOf(model.id))}
+                    disabled={!canWrite || limitBusy}
+                    onChange={event => {
+                      const next = event.currentTarget.value
+                      setLimitDrafts(current => ({ ...current, [model.id]: next }))
+                    }}
+                    onBlur={() => commitContextLimit(model.id)}
+                    onKeyDown={event => { if (event.key === 'Enter') commitContextLimit(model.id) }}
+                  />
+                  <span className="dbq-context-label">{t('models.contextLabel')}</span>
                 </span>
                 {/* The thinking levels this model actually offers, weakest first.
                     Selecting one is the session's job (the model picker), so this
@@ -1067,7 +1530,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
                   </span>
                 )}
               </span>
-            </label>
+            </div>
           ))}
         </div>
 
@@ -1111,6 +1574,42 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         </label>
         {toolsOn && <div className="dbq-note dbq-warn">{t('tools.warning')}</div>}
         {toolsError !== null && <span className="dbq-error">{toolsError}</span>}
+      </div>
+
+      {/* ---- daily check-in -------------------------------------------- */}
+      <div className="dbq-section">
+        <div className="dbq-section-title">
+          <span>{t('checkin.title')}</span>
+          <span className="dbq-count">
+            {checkin?.checkedIn === true ? t('checkin.done') : t('checkin.notYet')}
+          </span>
+        </div>
+        <div className="dbq-note">{t('checkin.auto')}</div>
+        {checkin !== undefined && checkin.checkedIn && (
+          <div className="dbq-row">
+            <div className="dbq-row-head">
+              <span className="dbq-label">{checkin.date}</span>
+              <span className="dbq-meta">
+                {t('checkin.days', { days: String(checkin.continuousDays) })}
+                {checkin.rewardAmount > 0 ? ` · ${t('checkin.reward', { amount: String(checkin.rewardAmount) })}` : ''}
+              </span>
+            </div>
+          </div>
+        )}
+        <div className="dbq-actions">
+          <button
+            type="button"
+            className="dbq-btn dbq-primary"
+            onClick={() => void onCheckin()}
+            disabled={!canWrite || checkinBusy || checkin?.checkedIn === true}
+          >
+            {checkinBusy ? t('checkin.checking') : t('checkin.button')}
+          </button>
+        </div>
+        <div className="dbq-note">{t('checkin.note')}</div>
+        {checkinError !== null && (
+          <span className="dbq-error">{t('checkin.failed', { reason: checkinError })}</span>
+        )}
       </div>
     </div>
   )

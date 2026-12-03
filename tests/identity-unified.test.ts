@@ -73,14 +73,25 @@ describe('unified request identity', () => {
     expect(request.headers['User-Agent']).toContain('TestAgent')
   })
 
-  it('sends the same identity on a 工作任务 turn', async () => {
+  it('sends the DESKTOP identity on a 工作任务 turn', async () => {
+    // REVERSED ON PURPOSE (was: "the same identity on a 工作任务 turn").
+    //
+    // The old rule was "one identity for both modes", chosen while the task
+    // path was not working and the mismatch looked like the cause. It was not:
+    // measured 2026-11-26, a task turn presenting the CAPTURED BROWSER identity
+    // is accepted (HTTP 200) and then failed server-side with
+    // 「请前往 <device_name> 电脑上继续对话」 — because the server checks that the
+    // machine's 工作任务 runtime is registered before it dispatches any
+    // `tool_local` command, and that registration belongs to the DESKTOP app.
+    //
+    // So a task turn now presents the desktop app's own ids. On a machine with no
+    // client installed it falls back to the frozen desktop constants, which is
+    // the only shape the server would recognise anyway.
     const request = await capturedChatRequest(true)
-    expect(request.url).toContain('aid=497858')
-    expect(request.url).toContain('device_platform=web')
-    expect(request.url).not.toContain('582478')
-    expect(request.url).not.toContain('pc_client')
-    expect(request.headers['User-Agent']).toContain('TestAgent')
-    expect(request.headers['User-Agent']).not.toContain('SamanthaDoubao')
-    expect(request.headers.Referer).toBe('https://www.doubao.com/chat/')
+    expect(request.url).toContain('aid=582478')
+    expect(request.url).toContain('pc_client')
+    expect(request.url).toContain('doubao_device_platform=desktop')
+    // The web aid belongs to a different install and must not leak in.
+    expect(request.url).not.toContain('aid=497858')
   })
 })

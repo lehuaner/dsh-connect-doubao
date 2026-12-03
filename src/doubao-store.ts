@@ -34,9 +34,13 @@ import { mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
+  CATALOG_AT_SAVE_FIELD,
+  CONTEXT_LIMITS_FIELD,
   ENABLED_MODEL_IDS_FIELD,
   PROFILE_DIR_FIELD,
   TOOL_EMULATION_FIELD,
+  catalogAtSaveOf,
+  contextLimitsOf,
   enabledIdsOf,
   profileDirOf,
   type DoubaoSettings,
@@ -52,10 +56,14 @@ function normalise(raw: unknown): Partial<DoubaoSettings> {
   const out: Partial<DoubaoSettings> = {}
   const ids = enabledIdsOf(raw)
   if (ids !== undefined) out.enabledModelIds = ids
+  const snapshot = catalogAtSaveOf(raw)
+  if (snapshot !== undefined) out.catalogAtSave = snapshot
   const tools = (raw as { toolEmulation?: unknown } | undefined)?.toolEmulation
   if (typeof tools === 'boolean') out.toolEmulation = tools
   const profile = (raw as { profileDir?: unknown } | undefined)?.profileDir
   if (typeof profile === 'string') out.profileDir = profile
+  const limits = contextLimitsOf(raw)
+  if (Object.keys(limits).length > 0) out.contextLimits = limits
   return out
 }
 
@@ -89,15 +97,21 @@ export function readStoredSettings(path: string = settingsFilePath()): Partial<D
 export function withStoredSettings(config: unknown, path: string = settingsFilePath()): DoubaoSettings {
   const base: DoubaoSettings = {
     enabledModelIds: enabledIdsOf(config) ?? [],
+    catalogAtSave: catalogAtSaveOf(config),
     toolEmulation: (config as { toolEmulation?: unknown } | undefined)?.toolEmulation !== false,
     profileDir: profileDirOf(config) ?? '',
+    contextLimits: contextLimitsOf(config),
   }
   const stored = readStoredSettings(path)
   return {
     enabledModelIds: stored.enabledModelIds ?? base.enabledModelIds,
+    catalogAtSave: stored.catalogAtSave ?? base.catalogAtSave,
     toolEmulation: stored.toolEmulation ?? base.toolEmulation,
     profileDir: stored.profileDir ?? base.profileDir,
-  }
+    contextLimits: Object.keys(stored.contextLimits ?? {}).length > 0
+      ? stored.contextLimits!
+      : base.contextLimits,
+  } as DoubaoSettings
 }
 
 /**
@@ -117,6 +131,7 @@ export function writeStoredSetting(
     field !== ENABLED_MODEL_IDS_FIELD
     && field !== TOOL_EMULATION_FIELD
     && field !== PROFILE_DIR_FIELD
+    && field !== CONTEXT_LIMITS_FIELD
   ) {
     throw new Error(`field ${field} is not persistable`)
   }
@@ -129,6 +144,9 @@ export function writeStoredSetting(
   } else if (field === TOOL_EMULATION_FIELD) {
     if (typeof value !== 'boolean') throw new Error(`invalid value for ${field}`)
     next.toolEmulation = value
+  } else if (field === CONTEXT_LIMITS_FIELD) {
+    const limits = contextLimitsOf({ [field]: value })
+    next.contextLimits = limits
   } else {
     if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
     next.profileDir = value
@@ -140,6 +158,42 @@ export function writeStoredSetting(
     renameSync(temp, path)
   } catch (error: unknown) {
     // A leftover temp file would accumulate on every failed save.
+    try { unlinkSync(temp) } catch { /* already gone */ }
+    throw error
+  }
+}
+
+/**
+ * Persist the ticked ids TOGETHER with a save-time catalog snapshot, atomically.
+ *
+ * The snapshot is what makes the checklist meaningful now that its ids come
+ * from live discovery: the picker filter keeps `ticked ∪ (catalog − snapshot)`,
+ * so a model the user saw and left unticked disappears, while a model Doubao
+ * ships after the save still shows up without a re-save. Writing both fields in
+ * ONE store write keeps them consistent — a crash between two writes could
+ * otherwise pair a fresh tick list with a stale snapshot.
+ *
+ * An empty `catalogIds` (discovery unavailable at save time) stores no snapshot,
+ * which makes the filter strict — the pre-snapshot behaviour — rather than
+ * whitelisting nothing and re-publishing everything.
+ */
+export function saveEnabledModelSelection(
+  ids: readonly string[],
+  catalogIds: readonly string[],
+  path: string = settingsFilePath(),
+): void {
+  const ticked = [...ids].filter((entry): entry is string => typeof entry === 'string')
+  const snapshot = [...catalogIds].filter((entry): entry is string => typeof entry === 'string')
+  const next = { ...readStoredSettings(path) }
+  next.enabledModelIds = ticked
+  if (snapshot.length > 0) next.catalogAtSave = snapshot
+  else delete next.catalogAtSave
+  mkdirSync(dirname(path), { recursive: true })
+  const temp = `${path}.${process.pid.toString()}.tmp`
+  try {
+    writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+    renameSync(temp, path)
+  } catch (error: unknown) {
     try { unlinkSync(temp) } catch { /* already gone */ }
     throw error
   }

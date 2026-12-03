@@ -54,6 +54,14 @@ export interface BrowserLoginOptions {
   timeoutMs?: number
   /** Called with progress text; the route does not need it, the CLI does. */
   onProgress?: (message: string) => void
+  /**
+   * Force a clean login screen instead of reusing a session already in the
+   * persistent Chromium profile. Used when ADDING a new account: without it a
+   * still-valid cookie from the previous scan would be captured again and the
+   * "new" account would silently be the same person. A re-login of the active
+   * account leaves this off so an existing session is reused where possible.
+   */
+  forceFresh?: boolean
 }
 
 export interface BrowserLoginResult {
@@ -412,14 +420,20 @@ export async function browserLogin(options: BrowserLoginOptions = {}): Promise<B
 
       // If the persistent profile already held a stale/rejected or incomplete
       // session on startup, clear it once so the official page presents a clean
-      // login screen instead of immediately sealing dead cookies.
+      // login screen instead of immediately sealing dead cookies. `forceFresh`
+      // widens this to a VALID session too: adding another account must show the
+      // QR screen rather than re-capture whoever was signed in last time.
       if (!checkedInitial) {
         checkedInitial = true
         if (pairs.get('sessionid') !== undefined) {
           const missingCore = CORE_AUTH_COOKIE_NAMES.filter((name) => !pairs.get(name))
-          const verdict = missingCore.length > 0 ? 'rejected' : await verifySessionOnline(buildCookieHeader(pairs))
+          const verdict = options.forceFresh === true
+            ? 'rejected'
+            : missingCore.length > 0 ? 'rejected' : await verifySessionOnline(buildCookieHeader(pairs))
           if (verdict === 'rejected') {
-            say('检测到旧登录态已失效，已清理，请在窗口里重新扫码登录…')
+            say(options.forceFresh === true
+              ? '添加新账号：已清理浏览器里的旧登录态，请在窗口里扫码登录另一个账号…'
+              : '检测到旧登录态已失效，已清理，请在窗口里重新扫码登录…')
             await clearCookiesAndReload(wsUrl, activePort)
             await sleep(1200)
             continue

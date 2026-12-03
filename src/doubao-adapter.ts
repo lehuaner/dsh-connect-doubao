@@ -26,12 +26,12 @@ import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { DoubaoShim } from './doubao-shim.ts'
 import {
-  DOUBAO_CONTEXT_WINDOW,
   DOUBAO_MAX_TOKENS,
   DOUBAO_MODELS,
   DOUBAO_PROVIDER,
   DOUBAO_PROVIDER_DISPLAY_NAME,
   DOUBAO_REASONING_LEVELS,
+  contextLimitFor,
   enabledModelsOf,
   levelIdOf,
   type DoubaoModelInfo,
@@ -151,11 +151,28 @@ function toPiModel(info: DoubaoModelInfo, baseUrl: string, providerId: string): 
     baseUrl,
     input: ['text'],
     cost: NO_COST,
-    contextWindow: DOUBAO_CONTEXT_WINDOW,
+    contextWindow: contextLimitFor(info.id),
     maxTokens: DOUBAO_MAX_TOKENS,
     reasoning: info.reasoning,
     thinkingLevelMap: levels,
-    compat: { supportsReasoningEffort: info.reasoning },
+    compat: {
+      supportsReasoningEffort: info.reasoning,
+      /**
+       * MAKE THE DSH SESSION ID REACH THE SHIM.
+       *
+       * The shim has to tell a forked child apart from its parent, and the only
+       * per-request identifier that differs is the session id DSH hands the
+       * adapter (`GenerateOptions.sessionId`). pi-ai forwards it to the
+       * provider as a `session_id` header when the model opts into its
+       * session-affinity headers; without this the shim would be back to
+       * guessing from the transcript, which is exactly what a fork defeats.
+       *
+       * `openai` format = `session_id` + `x-client-request-id`; Doubao ignores
+       * unknown inbound headers and the shim reads `session_id`.
+       */
+      sendSessionAffinityHeaders: true,
+      sessionAffinityFormat: 'openai',
+    },
   } as unknown as Model<Api>
 }
 
@@ -172,14 +189,24 @@ export interface DoubaoAdapter {
    *
    * `undefined` means "never configured" and serves the whole catalog; `[]`
    * serves nothing, which is a legitimate user choice.
+   *
+   * `catalogAtSave` is the picker's id list at save time (see
+   * `enabledModelsOf`): ids outside it stay visible as genuinely-new models.
+   * Omit it on saves that predate the snapshot — the filter is then strict.
    */
-  setEnabledModelIds(ids: string[] | undefined): void
+  setEnabledModelIds(ids: string[] | undefined, catalogAtSave?: readonly string[] | undefined): void
 }
 
 export interface DoubaoAdapterOptions {
   shim: DoubaoShim
   /** Initial ticked ids, or undefined for "never configured". */
   enabledModelIds?: string[] | undefined
+  /**
+   * Initial save-time catalog snapshot, or undefined for a pre-snapshot save
+   * (the filter is then strict — only ticked ids). Carried through
+   * {@link DoubaoAdapter.setEnabledModelIds} on every later save.
+   */
+  catalogAtSave?: string[] | undefined
   /**
    * Where the current catalog comes from. Defaults to the static list; the
    * plugin passes the DISCOVERED list so a model Doubao ships reaches this
@@ -212,6 +239,15 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
    */
   let enabledIds: string[] | undefined = options.enabledModelIds
 
+  /**
+   * The picker's id list at the last checklist save, or undefined for a
+   * pre-snapshot save. Bounds the "newly discovered models stay visible"
+   * whitelist in `enabledModelsOf` to what is genuinely new — without it the
+   * whole discovery catalog would ride that whitelist and the checklist could
+   * never remove a discovered entry.
+   */
+  let catalogAtSave: readonly string[] | undefined = options.catalogAtSave
+
   // pi-ai's `getModels` is synchronous and the shim's port binds asynchronously,
   // so the adapter warms the port once up front and reads the settled value.
   // `invalidate()` re-reads it; a failed bind leaves the catalog empty rather
@@ -235,8 +271,9 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
     const baseUrl = `${address}/v1`
     // Filtered by the checklist selection, drawn from the CURRENT catalog (the
     // discovered one when the client cache yields it). A model Doubao adds shows
-    // up here on the next rebuild rather than after a plugin release.
-    return enabledModelsOf(enabledIds, (options.modelsProvider ?? (() => DOUBAO_MODELS))())
+    // up here on the next rebuild rather than after a plugin release — but only
+    // if it is NEW relative to the save-time snapshot, or the user ticked it.
+    return enabledModelsOf(enabledIds, (options.modelsProvider ?? (() => DOUBAO_MODELS))(), catalogAtSave)
       .map(info => toPiModel(info, baseUrl, providerId))
   }
 
@@ -314,8 +351,9 @@ export function createDoubaoAdapter(options: DoubaoAdapterOptions): DoubaoAdapte
       syncBaseUrl ??= shim.baseUrlSync()
       profiles = new Map<string, ResolvedPiAiProviderProfile>([[providerId, profile]])
     },
-    setEnabledModelIds: (ids) => {
+    setEnabledModelIds: (ids, seenIds) => {
       enabledIds = ids
+      if (seenIds !== undefined) catalogAtSave = seenIds
       syncBaseUrl ??= shim.baseUrlSync()
       profiles = new Map<string, ResolvedPiAiProviderProfile>([[providerId, profile]])
     },

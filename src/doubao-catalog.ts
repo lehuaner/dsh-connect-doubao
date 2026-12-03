@@ -57,6 +57,46 @@ export const DOUBAO_PROVIDER_DISPLAY_NAME = '豆包（Doubao）'
 export const DOUBAO_CONTEXT_WINDOW = 128_000
 
 /**
+ * Per-model context-window overrides, applied at read time.
+ *
+ * Set from the plugin settings (`contextLimits`). Absent ids fall back to
+ * {@link DOUBAO_CONTEXT_WINDOW}. Lives in module state rather than being threaded
+ * through every model-builder call site: the catalog, the adapter and the
+ * upstream request builder all need the same answer, and the settings write
+ * lands through `setContextLimitOverrides` exactly once.
+ */
+let contextLimitOverrides: Record<string, number> = {}
+
+/** Replace the per-model context-window overrides (model id → tokens). */
+export function setContextLimitOverrides(limits: Record<string, number>): void {
+  const clean: Record<string, number> = {}
+  for (const [id, value] of Object.entries(limits)) {
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 1000) clean[id] = Math.round(value)
+  }
+  contextLimitOverrides = clean
+}
+
+/** The effective context window for one model: override, else the default. */
+export function contextLimitFor(modelId: string): number {
+  const value = contextLimitOverrides[modelId]
+  return typeof value === 'number' && value >= 1000 ? value : DOUBAO_CONTEXT_WINDOW
+}
+
+/**
+ * The 工作任务 `input_token_limit` for one model.
+ *
+ * The captured client sends a literal `"256k"` here regardless of the model, and
+ * the chat-side `contextWindow` is 128k — two different budgets. When the user
+ * overrides a model's limit BOTH follow it (formatted as `Nk`); with no override
+ * the captured 256k task budget is kept so behaviour is unchanged.
+ */
+export function taskInputLimitFor(modelId: string): string {
+  const value = contextLimitOverrides[modelId]
+  if (typeof value !== 'number' || value < 1000) return '256k'
+  return `${Math.round(value / 1000)}k`
+}
+
+/**
  * Output ceiling, in tokens.
  *
  * Deliberately modest: the compaction trigger is `W − O − headroom`, so a
@@ -341,6 +381,17 @@ export interface DoubaoModelInfo {
    * publishes 低/中/高, so one shared list is wrong for at least one of them.
    */
   reasoningOptions?: readonly DoubaoReasoningOption[]
+  /**
+   * The model's REAL context window in tokens, as the Doubao app configures it.
+   *
+   * Sources: `context_window_usage.total_window_size` reported by the server
+   * (measured 300k for the DeepSeek V4.1 Flash route, 2026-11-26) and the app's
+   * own `memory_profile` labels ("300k_230"). Used for compaction pressure and
+   * the picker's advertised window instead of the shared
+   * {@link DOUBAO_CONTEXT_WINDOW} default, which was a single guess for every
+   * model.
+   */
+  contextWindow?: number
 }
 
 /** A menu tag that states a price multiplier or a campaign. */
@@ -391,11 +442,11 @@ export const DOUBAO_MODELS: readonly DoubaoModelInfo[] = [
   // frames carried no 10040 container, while the same request on 2.1 Pro flipped
   // to `thinking: true`. Declaring `reasoning: false` is therefore what makes the
   // picker honest — it stops offering 低/中/高 on a route that cannot think.
-  { id: '0', name: '豆包 快速', reasoning: false },
-  { id: '3', name: '豆包 2.1 Turbo', badge: '专家', reasoning: true },
-  { id: 'seed-lite-7b', name: '豆包 2.1 Lite', badge: '工作任务', reasoning: true, taskMode: true },
-  { id: '5', name: '豆包 2.1 Pro', badge: '工作任务', reasoning: true, taskMode: true },
-  { id: '9', name: '自动', badge: '工作任务', reasoning: true, taskMode: true },
+  { id: '0', name: '豆包 快速', reasoning: false, contextWindow: 128_000 },
+  { id: '3', name: '豆包 2.1 Turbo', badge: '专家', reasoning: true, contextWindow: 256_000 },
+  { id: 'seed-lite-7b', name: '豆包 2.1 Lite', badge: '工作任务', reasoning: true, taskMode: true, contextWindow: 128_000 },
+  { id: '5', name: '豆包 2.1 Pro', badge: '工作任务', reasoning: true, taskMode: true, contextWindow: 256_000 },
+  { id: '9', name: '自动', badge: '工作任务', reasoning: true, taskMode: true, contextWindow: 256_000 },
   // Not a Doubao model_item_key — a DSH-side capability alias. Selecting it runs
   // a chat turn under `input_skill: imageGen`, and Doubao answers with real
   // generated images (Seedream 5.0), verified live 2026-11-02.
@@ -493,7 +544,7 @@ export function discoverDoubaoModels(
   return models.map((model) => ({
     id: model.id,
     name: model.badge === undefined ? model.name : `${model.name} · ${model.badge}`,
-    contextWindow: DOUBAO_CONTEXT_WINDOW,
+    contextWindow: contextLimitFor(model.id),
     maxTokens: DOUBAO_MAX_TOKENS,
     // Text-only: this route sends one Doubao text_block and never forwards
     // image parts, so advertising otherwise would be a lie the picker honours.
@@ -512,19 +563,33 @@ export function discoverDoubaoModels(
  * `undefined` (never configured) serves the whole catalog: a first-run install
  * must show its models. Ids that no longer exist are dropped.
  *
- * A model DISCOVERED after the user last saved is kept even when it is not in
- * their tick list — otherwise a new Doubao release would be invisible until the
- * user thought to reopen the card and re-save, which is exactly the staleness
- * this path exists to remove.
+ * `catalogAtSave` is the id list the picker offered when the user last saved.
+ * A model DISCOVERED AFTER that save is kept even when it is not in their tick
+ * list — otherwise a new Doubao release would be invisible until the user
+ * thought to reopen the card and re-save, which is exactly the staleness this
+ * path exists to remove. A model present at save time and left unticked is
+ * dropped: that is the whole point of the checklist.
+ *
+ * EARLIER BEHAVIOUR, and why it was wrong: the filter used to whitelist every
+ * id not in the STATIC catalog, which made sense when the checklist listed the
+ * static six entries. Discovery now supplies the checklist ids, so every
+ * discovered entry took the whitelist branch and ticking one could never
+ * remove the others — the user reported exactly that ("只勾选了一个模型，但
+ * 下拉菜单里显示了好多模型", 2026-12-02). The snapshot bounds the whitelist to
+ * what is genuinely NEW since the save. `undefined` (a save made before the
+ * snapshot existed) is strict: only ticked ids.
  */
 export function enabledModelsOf(
   enabledIds: string[] | undefined,
   models: readonly DoubaoModelInfo[] = DOUBAO_MODELS,
+  catalogAtSave?: readonly string[] | undefined,
 ): DoubaoModelInfo[] {
   if (enabledIds === undefined || enabledIds.length === 0) return [...models]
   const wanted = new Set(enabledIds)
-  const known = new Set(DOUBAO_MODELS.map((model) => model.id))
-  return models.filter((model) => wanted.has(model.id) || !known.has(model.id))
+  const seenAtSave = catalogAtSave === undefined || catalogAtSave.length === 0
+    ? undefined
+    : new Set(catalogAtSave)
+  return models.filter((model) => wanted.has(model.id) || (seenAtSave !== undefined && !seenAtSave.has(model.id)))
 }
 
 /** One catalog entry as the card's checklist consumes it. */

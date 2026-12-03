@@ -47,6 +47,7 @@ import {
   DEFAULT_BOT_ID,
 } from './doubao-upstream.ts'
 import {
+  DOUBAO_CONTEXT_WINDOW,
   DOUBAO_MODELS,
   DOUBAO_UNAVAILABLE_MODELS,
   DOUBAO_IMAGE_MODEL_ID,
@@ -55,6 +56,16 @@ import {
   supportsReasoning,
   type DoubaoModelInfo,
 } from './doubao-catalog.ts'
+
+/**
+ * Measured context windows for routes the client menu exposes but the static
+ * catalog does not list. Source: `context_window_usage.total_window_size` in the
+ * server's own responses (capture 2026-11-26: the DeepSeek V4.1 Flash route
+ * reports 300000).
+ */
+const DISCOVERED_CONTEXT_WINDOWS: Record<string, number> = {
+  'person-deepseek-v4-1-flash-261017': 300_000,
+}
 
 /** How long a discovery result is reused before re-reading the cache. */
 export const DISCOVERY_TTL_MS = 10 * 60 * 1000
@@ -490,9 +501,15 @@ export function discoverModels(now = Date.now()): DoubaoModelInfo[] | undefined 
       // plain product name (「GLM 5.3」, not 「工作任务 GLM 5.3」) — without this the
       // card would render it as an ordinary chat entry while it runs in task mode.
       const badge = staticMatch?.badge ?? (taskMode ? TASK_MODE_PREFIX : undefined)
+      // Real context window: static catalog value first, then the measured
+      // server-side window for discovered routes, then the shared default.
+      const contextWindow = staticMatch?.contextWindow
+        ?? DISCOVERED_CONTEXT_WINDOWS[entry.key]
+        ?? DOUBAO_CONTEXT_WINDOW
       return {
         id: entry.key,
         name: staticMatch?.name ?? entry.name,
+        contextWindow,
         ...(badge !== undefined ? { badge } : {}),
         // The menu dump flags every entry as reasoning-capable; whether it can
         // actually think is a measurement, not a menu property.

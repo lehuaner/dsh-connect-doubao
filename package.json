@@ -2,7 +2,7 @@
   "name": "dsh-connect-doubao",
   "displayName": "DSH Connect Doubao",
   "description": "把豆包（Doubao）账号接入 DeepSeek Harness：实时发现线上菜单模型、对话框直接展示计费倍率与对比、按需透传上游返回的 reasoning_content（不保证提供隐藏推理）、「工作任务」模型（走会员付费额度）、Seedream 生图，以及原生 Token 用量/会话统计与实时额度看板。只需浏览器扫码登录一次；仅 Windows x64，会话用 DPAPI 密封在本机。",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "license": "MIT",
   "keywords": [
     "dsh-plugin",
@@ -48,7 +48,7 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json",
     "probe": "node lib/cli-probe.js",
     "doctor": "node lib/cli-doctor.js",
-    "test": "vitest run",
+    "test": "vitest run --no-file-parallelism",
     "check": "npm run typecheck && npm run build && npm run test && npm run check:locale",
     "check:locale": "node scripts/check-locale-literals.mjs"
   },
@@ -107,3 +107,5 @@
     "vitest": "^4.1.11"
   }
 }
+
+

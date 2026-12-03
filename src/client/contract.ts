@@ -181,6 +181,19 @@ export interface DoubaoRateTag {
   kind: 'ratio' | 'promo'
 }
 
+/**
+ * The multiplier part of a rate tag: `"限时优惠 0.01x"` → `"0.01x"`.
+ *
+ * Campaign labels around the multiplier make the tag long; the multiplier is
+ * the actual number the user wants to see. The full text remains available as
+ * a tooltip, so nothing about the claim is hidden.
+ */
+export function rateMultiplierOf(rate: DoubaoRateTag | null): string | null {
+  if (rate === null) return null
+  const match = /([\d.]+x)/i.exec(rate.text)
+  return match?.[1] ?? rate.text
+}
+
 export interface DoubaoModelEntry {
   /** The real `model_item_key`, verbatim. */
   id: string
@@ -213,6 +226,23 @@ export const DOUBAO_CATALOG_PATH = '/plugins/dsh-connect-doubao/catalog'
  */
 export const DOUBAO_SAVE_PATH = '/plugins/dsh-connect-doubao/__save'
 
+/** Route serving (and triggering) the daily check-in. */
+export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
+
+/** What `GET/POST {DOUBAO_CHECKIN_PATH}` returns. */
+export interface DoubaoCheckinView {
+  ok: boolean
+  checkedIn: boolean
+  date: string
+  continuousDays: number
+  rewardAmount: number
+  rewardType: string
+  at: number
+  /** True when the read came from the persisted record (no network call). */
+  fromCache: boolean
+  error: string | null
+}
+
 /** Settings field holding the ticked entry ids. */
 export const DOUBAO_ENABLED_MODELS_FIELD = 'enabledModelIds'
 
@@ -232,6 +262,62 @@ export function enabledModelIdsOf(configured: unknown): string[] | undefined {
 
 /** Settings field holding the tool-emulation switch. */
 export const DOUBAO_TOOL_EMULATION_FIELD = 'toolEmulation'
+
+/** Settings field holding per-model context-window overrides (tokens). */
+export const DOUBAO_CONTEXT_LIMITS_FIELD = 'contextLimits'
+
+/**
+ * The built-in context window a model gets when the user sets no override.
+ *
+ * Mirrors `DOUBAO_CONTEXT_WINDOW` in `doubao-catalog.ts` (server-side); the
+ * client cannot import that module, so the value is pinned here. Keep in sync.
+ */
+export const DOUBAO_DEFAULT_CONTEXT_WINDOW = 128_000
+
+/**
+ * Render a token count the way Doubao labels windows: `128000` → `"128k"`,
+ * `1000000` → `"1M"`. Whole M takes precedence over k when exact.
+ */
+export function formatContextLimit(tokens: number): string {
+  if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`
+  if (tokens >= 1000 && tokens % 1000 === 0) return `${tokens / 1000}k`
+  return String(tokens)
+}
+
+/**
+ * Parse a user-typed context limit: `"128k"`/`"128K"` → 128000, `"1M"`/`"1m"` →
+ * 1000000, a plain number is tokens as-is. Returns `undefined` when the input is
+ * not a recognisable limit (caller reports invalid input).
+ */
+export function parseContextLimitInput(raw: string): number | undefined {
+  const trimmed = raw.trim().toLowerCase()
+  if (trimmed === '') return undefined
+  const m = /^(\d+(?:\.\d+)?)([km])?$/.exec(trimmed)
+  if (m === null) return undefined
+  const base = Number(m[1])
+  if (!Number.isFinite(base) || base <= 0) return undefined
+  const unit = m[2]
+  if (unit === 'k') return Math.round(base * 1000)
+  if (unit === 'm') return Math.round(base * 1_000_000)
+  return Math.round(base)
+}
+
+/**
+ * Read the per-model context-window overrides out of a settings snapshot.
+ *
+ * Mirrors the server-side `contextLimitsOf`: only positive finite numbers
+ * survive, and anything else in the map is dropped rather than poisoning the
+ * request's `input_token_limit`.
+ */
+export function contextLimitsOf(configured: unknown): Record<string, number> {
+  const value = (configured as { contextLimits?: unknown } | undefined)?.contextLimits
+  if (value === undefined || value === null || typeof value !== 'object' || Array.isArray(value)) return {}
+  const out: Record<string, number> = {}
+  for (const [modelId, tokens] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof tokens === 'number' && Number.isFinite(tokens) && tokens > 0) out[modelId] = Math.round(tokens)
+  }
+  return out
+}
 
 /**
  * Read the tool-emulation switch out of a settings snapshot.
@@ -270,6 +356,32 @@ export interface DoubaoAuthView {
   expiresAt: number | null
   daysLeft: number | null
   detail: string | null
+}
+
+/** Host route listing and managing accounts. */
+export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao/accounts'
+
+/** Non-secret metadata for one signed-in account. */
+export interface DoubaoAccountEntryView {
+  /** Opaque id — used only in route requests, never displayed. */
+  id: string
+  /** User-chosen label, e.g. 「豆包账号 1」. */
+  label: string
+  /** Epoch ms when the session was saved. */
+  savedAt: number
+}
+
+/** Payload `GET|POST {DOUBAO_ACCOUNTS_PATH}` returns. Metadata only. */
+export interface DoubaoAccountsView {
+  ok: boolean
+  accounts: DoubaoAccountEntryView[]
+  activeId: string | null
+  /** For a session-scoped read: the account bound to that DSH session. */
+  binding?: { accountId: string; locked: boolean } | undefined
+  /** The account id serving the session (binding or global active). */
+  sessionAccountId?: string | null
+  /** Non-secret explanation of a failed action, or null. */
+  error: string | null
 }
 
 /* ------------------------------------------------------------------ *

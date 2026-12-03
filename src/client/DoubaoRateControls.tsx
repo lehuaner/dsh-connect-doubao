@@ -9,9 +9,10 @@
  *    beside the model selector trigger when a Doubao model is active, opening
  *    a portal popover with the full model multiplier table and refresh action.
  */
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { DoubaoModelEntry, DoubaoRateTag } from './contract.ts'
+import type { DoubaoAccountsView, DoubaoModelEntry, DoubaoRateTag } from './contract.ts'
+import { DOUBAO_ACCOUNTS_PATH, DOUBAO_SAVE_PATH, enabledModelIdsOf, rateMultiplierOf } from './contract.ts'
 import type { Translate } from './locales.ts'
 import { DOUBAO_CARD_CSS } from './styles.ts'
 import {
@@ -78,7 +79,7 @@ function RatePill({ rate, tooltip }: { rate: DoubaoRateTag; tooltip?: string | u
       className={rate.kind === 'promo' ? 'dbq-picker-rate dbq-picker-rate-promo' : 'dbq-picker-rate'}
       {...(tooltip !== undefined ? { title: tooltip } : {})}
     >
-      {rate.text}
+      {rateMultiplierOf(rate)}
     </span>
   )
 }
@@ -198,7 +199,72 @@ export function DoubaoComposerRateControl({
   const isDoubao = isDoubaoProviderId(selection?.provider)
 
   const catalog = useDoubaoCatalog()
+  const [enabledIds, setEnabledIds] = useState<string[] | undefined>(undefined)
+  useEffect(() => {
+    let cancelled = false
+    const load = async (): Promise<void> => {
+      try {
+        const response = await fetch(DOUBAO_SAVE_PATH)
+        if (!response.ok) return
+        const body = (await response.json()) as { value?: unknown }
+        if (cancelled) return
+        const ids = enabledModelIdsOf(body.value)
+        if (ids !== undefined && ids.length > 0) setEnabledIds(ids)
+      } catch {
+        /* a failed read shows the full list rather than an empty picker */
+      }
+    }
+    void load()
+    return () => { cancelled = true }
+  }, [catalog])
+
   const [open, setOpen] = useState(false)
+
+  // ---- per-session account choice (shown in the same popover) ----------
+  const [accounts, setAccounts] = useState<DoubaoAccountsView | undefined>(undefined)
+  const [bindBusy, setBindBusy] = useState(false)
+  const [bindError, setBindError] = useState<string | null>(null)
+  const loadAccounts = useCallback(async (): Promise<void> => {
+    if (sessionId === undefined || sessionId === '') return
+    try {
+      const response = await fetch(`${DOUBAO_ACCOUNTS_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+      })
+      if (!response.ok) return
+      const view = await response.json() as DoubaoAccountsView
+      if (Array.isArray(view.accounts)) setAccounts(view)
+    } catch {
+      /* account section stays hidden when the route is unavailable */
+    }
+  }, [sessionId])
+  useEffect(() => { void loadAccounts() }, [loadAccounts, open])
+  const onBindAccount = useCallback(async (accountId: string): Promise<void> => {
+    if (sessionId === undefined) return
+    setBindBusy(true)
+    setBindError(null)
+    try {
+      const response = await fetch(DOUBAO_ACCOUNTS_PATH, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', accept: 'application/json', 'x-dsh-doubao-write': '1' },
+        body: JSON.stringify({ action: 'bind', sessionId, id: accountId }),
+      })
+      const view = await response.json().catch(() => null) as DoubaoAccountsView | null
+      if (view === null || !view.ok) {
+        setBindError(view?.error ?? `HTTP ${String(response.status)}`)
+      } else {
+        setAccounts(view)
+        if (view.error !== null) setBindError(view.error)
+      }
+    } catch (error: unknown) {
+      setBindError((error as Error)?.message ?? 'unknown error')
+    } finally {
+      setBindBusy(false)
+    }
+  }, [sessionId])
+
   const [refreshing, setRefreshing] = useState(false)
   const [coords, setCoords] = useState<PopoverCoords>({ bottom: 64, right: 16 })
   const rootRef = useRef<HTMLDivElement>(null)
@@ -235,19 +301,46 @@ export function DoubaoComposerRateControl({
     }
   }, [open])
 
+  const modelsAll: DoubaoModelEntry[] = catalog?.ok === true ? catalog.models : []
+  const visibleModels = enabledIds !== undefined && enabledIds.length > 0
+    ? modelsAll.filter((model) => enabledIds.includes(model.id))
+    : modelsAll
   if (!isDoubao) return null
 
   const activeModelId = selection?.model
   const activeEntry = findCatalogModelEntry(catalog, activeModelId)
   const activeRate = activeEntry?.rate ?? null
-  const pillText = activeRate !== null
-    ? t('picker.controlLabel', { rate: activeRate.text })
-    : t('picker.controlUnknown')
-  const ariaLabel = t('picker.controlAria', {
-    rate: activeRate?.text ?? t('picker.rateUnavailable'),
-  })
+  // 名称在前、倍率在后，与 WorkBuddy 的模型标签同形：一眼看出这个数字属于哪个
+  // 模型，不必先回头读左边的选择器。目录还没落到本地时退回纯倍率，避免出现
+  // 「 · 0.65x」这种只有分隔符没有主语的文案。
+  const activeName = (activeEntry?.name ?? '').trim()
+  // The pill carries the multiplier only: a campaign label such as
+  // 「限时优惠 0.01x」 would make the picker control long; the full text stays
+  // available as the pill's tooltip via `activeRateText`.
+  const rateText = rateMultiplierOf(activeRate)
+  const pillText = activeName !== ''
+    ? (activeRate !== null
+        ? t('picker.controlLabelNamed', { name: activeName, rate: rateText ?? activeRate.text })
+        : t('picker.controlUnknownNamed', { name: activeName }))
+    : (activeRate !== null
+        ? t('picker.controlLabel', { rate: rateText ?? activeRate.text })
+        : t('picker.controlUnknown'))
+  const activeRateText = rateText ?? activeRate?.text ?? t('picker.rateUnavailable')
+  const ariaLabel = activeName !== ''
+    ? t('picker.controlAriaNamed', { name: activeName, rate: activeRateText })
+    : t('picker.controlAria', { rate: activeRateText })
 
-  const models: DoubaoModelEntry[] = catalog?.ok === true ? catalog.models : []
+
+  /**
+   * The picker shows the TICKED models, not the whole catalog.
+   *
+   * The catalog route serves every discovered entry (the settings checklist
+   * needs the full list to tick from), so the enabled filter is applied here:
+   * the plugin's own settings file carries `enabledModelIds`, and an absent or
+   * empty list means "never configured" — serve everything, same rule the
+   * adapter uses.
+   */
+
 
   const onRefresh = async () => {
     setRefreshing(true)
@@ -283,11 +376,11 @@ export function DoubaoComposerRateControl({
         </button>
       </div>
 
-      {models.length === 0 ? (
+      {visibleModels.length === 0 ? (
         <div className="dbq-rate-popover-empty">{t('picker.empty')}</div>
       ) : (
         <div className="dbq-rate-popover-list">
-          {models.map((entry) => {
+          {visibleModels.map((entry) => {
             const current = activeEntry?.id === entry.id || entry.id === activeModelId
             return (
               <div
@@ -308,6 +401,46 @@ export function DoubaoComposerRateControl({
               </div>
             )
           })}
+        </div>
+      )}
+
+      {/* ---- per-session account choice --------------------------------
+          Doubao ties an upstream thread to the account that created it, so the
+          account can be chosen only before the first message. Once the first
+          turn is sent the binding locks and the buttons disable. */}
+      {accounts !== undefined && accounts.accounts.length > 0 && (
+        <div className="dbq-account-picker">
+          <div className="dbq-rate-popover-title">{t('picker.accountTitle')}</div>
+          <div className="dbq-note">{t('picker.accountNote')}</div>
+          <div className="dbq-rate-popover-list">
+            {accounts.accounts.map((entry) => {
+              const used = entry.id === accounts.sessionAccountId
+              const locked = accounts.binding?.locked === true
+              return (
+                <div
+                  key={entry.id}
+                  className={used ? 'dbq-rate-popover-row dbq-rate-popover-row-active' : 'dbq-rate-popover-row'}
+                >
+                  <span className="dbq-rate-popover-model">
+                    <span className="dbq-rate-popover-name">{entry.label}</span>
+                    {used && <span className="dbq-rate-current-tag">{t('picker.currentBadge')}</span>}
+                  </span>
+                  <button
+                    type="button"
+                    className="dbq-btn"
+                    disabled={bindBusy || used || locked}
+                    onClick={() => void onBindAccount(entry.id)}
+                  >
+                    {used ? t('picker.accountUsing') : t('picker.accountUse')}
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+          {accounts.binding?.locked === true && (
+            <div className="dbq-note">{t('picker.accountLocked')}</div>
+          )}
+          {bindError !== null && <div className="dbq-error">{bindError}</div>}
         </div>
       )}
 

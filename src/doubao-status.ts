@@ -15,14 +15,26 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { fetchQuota, findWindow, millisUntilReset, invalidateQuotaCache, type QuotaWindow } from './doubao-quota.ts'
 import {
+  activeAccountId,
+  addBrowserAccount,
   describeProfileLocation,
   invalidateCredentialCache,
+  listAccounts,
   loadDoubaoCredentials,
+  removeAccount,
+  renameAccount,
   saveBrowserCredentials,
+  setActiveAccount,
+  setSessionAccount,
+  sessionAccount,
+  accountIdForSession,
+  type DoubaoAccountMeta,
+  type SessionAccountBinding,
 } from './doubao-auth.ts'
 import { browserLogin } from './doubao-auth-browser.ts'
 import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'
+import { isCheckedInToday, readCheckinState, runDoubaoCheckin } from './doubao-checkin.ts'
 import { invalidateRenewals } from './doubao-upstream.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
@@ -32,6 +44,9 @@ export const DOUBAO_QUOTA_PATH = '/plugins/dsh-connect-doubao/quota'
 
 /** Route serving the model checklist's catalog. */
 export const DOUBAO_CATALOG_PATH = '/plugins/dsh-connect-doubao/catalog'
+
+/** Route serving (and triggering) the daily check-in. */
+export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
 
 /** Route serving live runtime session & token usage statistics. */
 export const DOUBAO_STATS_PATH = '/plugins/dsh-connect-doubao/stats'
@@ -299,7 +314,7 @@ export interface SettingsLike {
  * with the client-cookie path, and a field with no writer only invites a
  * half-applied change: it would land on disk but reach nothing until a restart.
  */
-const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation'])
+const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation', 'contextLimits', 'taskDesktopUa'])
 
 /** Read and parse a JSON request body, bounded. */
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -376,9 +391,21 @@ export function registerDoubaoSaveRoute(
         // Shape-check before touching the file: a wrong type would be written
         // verbatim and then rejected by the schema on the next host start.
         const value = body?.value
+        /**
+         * Shape-check per field. `contextLimits` is an id→tokens map and needs
+         * its own branch: the old code only accepted an array or a boolean, so
+         * saving a context limit answered 400 and the card fell back to the
+         * previous value.
+         */
         const valid = field === 'enabledModelIds'
           ? Array.isArray(value) && value.every(entry => typeof entry === 'string')
-          : typeof value === 'boolean'
+          : field === 'contextLimits'
+            ? value !== null
+              && typeof value === 'object'
+              && !Array.isArray(value)
+              && Object.entries(value as Record<string, unknown>).every(([key, tokens]) =>
+                key !== '' && typeof tokens === 'number' && Number.isFinite(tokens) && tokens >= 1000)
+            : typeof value === 'boolean'
         if (!valid) {
           json(res, 400, { error: `invalid value for ${field}` })
           return
@@ -423,6 +450,108 @@ export function registerDoubaoQuotaRoute(
       }
       try {
         json(res, 200, await doubaoQuotaView(force ? { force: true } : {}))
+      } catch (error: unknown) {
+        json(res, 500, { error: safeMessage(error) })
+      }
+    },
+  })
+}
+
+/** The check-in payload `GET/POST {DOUBAO_CHECKIN_PATH}` returns. */
+export interface DoubaoCheckinView {
+  ok: boolean
+  /** True when today is claimed (freshly or previously). */
+  checkedIn: boolean
+  /** The recorded date, `YYYY-MM-DD`, or an empty string. */
+  date: string
+  continuousDays: number
+  rewardAmount: number
+  rewardType: string
+  /** Epoch ms of the recorded attempt, or 0. */
+  at: number
+  /** True when this read came from the persisted record (no network call). */
+  fromCache: boolean
+  /** Failure text, or null. */
+  error: string | null
+}
+
+/**
+ * Register the check-in route.
+ *
+ * `GET` reports the persisted state only (zero network). `POST` performs a
+ * check-in, and is a no-op when today is already recorded — the route never
+ * touches an account that already signed today.
+ */
+export function registerDoubaoCheckinRoute(
+  ctx: { webServer: WebServerLike },
+  deps: {
+    resolveCredentials?: () => { ok: boolean; reason?: string } & Record<string, unknown>
+  } = {},
+): () => void {
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_CHECKIN_PATH,
+    handler: async (req, res) => {
+      /**
+       * A POST carrying the write header is not a "simple" request, so the
+       * browser sends an OPTIONS preflight first. Answering it here is required:
+       * without it the preflight got a 405 and the POST never happened.
+       */
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          'access-control-allow-origin': req.headers.origin ?? 'null',
+          'access-control-allow-methods': 'GET, POST, OPTIONS',
+          'access-control-allow-headers': `content-type, ${WRITE_HEADER}`,
+          'access-control-max-age': '600',
+          'cache-control': 'no-store',
+        })
+        res.end()
+        return
+      }
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+      const state = readCheckinState()
+      if (req.method === 'GET') {
+        const view: DoubaoCheckinView = {
+          ok: true,
+          checkedIn: isCheckedInToday(state),
+          date: state.lastCheckinDate,
+          continuousDays: state.last?.continuousDays ?? 0,
+          rewardAmount: state.last?.rewardAmount ?? 0,
+          rewardType: state.last?.rewardType ?? '',
+          at: state.last?.at ?? 0,
+          fromCache: true,
+          error: null,
+        }
+        json(res, 200, view)
+        return
+      }
+      try {
+        const credentials = loadDoubaoCredentials()
+        if (!credentials.ok) {
+          json(res, 200, {
+            ok: false, checkedIn: false, date: state.lastCheckinDate,
+            continuousDays: 0, rewardAmount: 0, rewardType: '', at: 0,
+            fromCache: false, error: credentials.reason ?? 'not signed in',
+          } satisfies DoubaoCheckinView)
+          return
+        }
+        const outcome = await runDoubaoCheckin(credentials)
+        const after = readCheckinState()
+        json(res, 200, {
+          ok: outcome.error === null,
+          checkedIn: outcome.result?.checkedIn === true || isCheckedInToday(after),
+          date: after.lastCheckinDate,
+          continuousDays: outcome.result?.continuousDays ?? after.last?.continuousDays ?? 0,
+          rewardAmount: outcome.result?.rewardAmount ?? after.last?.rewardAmount ?? 0,
+          rewardType: outcome.result?.rewardType ?? after.last?.rewardType ?? '',
+          at: outcome.result?.at ?? after.last?.at ?? 0,
+          fromCache: outcome.skipped,
+          error: outcome.error,
+        } satisfies DoubaoCheckinView)
       } catch (error: unknown) {
         json(res, 500, { error: safeMessage(error) })
       }
@@ -486,6 +615,28 @@ export function registerDoubaoCatalogRoute(
 
 /** Route the card reads the session state through, and starts a sign-in on. */
 export const DOUBAO_AUTH_PATH = '/plugins/dsh-connect-doubao/auth'
+
+/** Route the card lists/adds/removes/switches/renames accounts through. */
+export const DOUBAO_ACCOUNTS_PATH = '/plugins/dsh-connect-doubao/accounts'
+
+/**
+ * The accounts payload. Metadata only — opaque ids, user labels and timestamps.
+ * No cookie, token, header, email or phone ever crosses this boundary.
+ */
+export interface DoubaoAccountsView {
+  ok: boolean
+  accounts: DoubaoAccountMeta[]
+  activeId: string | null
+  /**
+   * For a session-scoped read (GET/POST with `sessionId`): the account this
+   * conversation uses and whether its first turn has locked the choice.
+   */
+  binding?: SessionAccountBinding | undefined
+  /** The account id that actually serves the session (binding or active). */
+  sessionAccountId?: string | null
+  /** Non-secret explanation of a failed action, or null on success. */
+  error: string | null
+}
 
 /**
  * The session payload.
@@ -629,6 +780,199 @@ export function registerDoubaoAuthRoute(
           detail: `登录成功但凭据保存失败：${safeMessage(error)}`,
         } satisfies DoubaoAuthView)
       }
+    },
+  })
+}
+
+/**
+ * Build the accounts view from the store. Metadata only; never a secret.
+ */
+function accountsView(error: string | null = null, sessionId?: string): DoubaoAccountsView {
+  try {
+    const base: DoubaoAccountsView = {
+      ok: true,
+      accounts: listAccounts(),
+      activeId: activeAccountId(),
+      error,
+    }
+    if (sessionId !== undefined && sessionId !== '') {
+      base.binding = sessionAccount(sessionId)
+      base.sessionAccountId = accountIdForSession(sessionId)
+    }
+    return base
+  } catch (errorUnknown: unknown) {
+    return { ok: false, accounts: [], activeId: null, error: safeMessage(errorUnknown) }
+  }
+}
+
+/** Read `sessionId` from a query string (?sessionId=…) without decoding secrets. */
+function sessionIdFromQuery(req: IncomingMessage): string | undefined {
+  const url = req.url ?? ''
+  const at = url.indexOf('?')
+  if (at < 0) return undefined
+  try {
+    const value = new URLSearchParams(url.slice(at + 1)).get('sessionId')
+    return value === null || value === '' ? undefined : value
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Register the account-management route.
+ *
+ * GET lists the accounts and the active id. POST is a WRITE (guarded by
+ * `x-dsh-doubao-write`) and accepts exactly one of:
+ *
+ *   { "action": "add",    "label"?: string }   — browser QR sign-in, new account
+ *   { "action": "switch", "id": string }       — make an existing account active
+ *   { "action": "remove", "id": string }       — delete an account
+ *   { "action": "rename", "id": string, "label": string }
+ *
+ * `add` is long-running: the browser window stays open for the whole scan, so
+ * the request is held open (like the auth route) instead of polled. All other
+ * actions are immediate. Every action that changes the active session invalidates
+ * the credential/quota/discovery caches so the card reflects the new account
+ * on its next read.
+ */
+export function registerDoubaoAccountsRoute(
+  ctx: { webServer: WebServerLike },
+  deps: { onChanged?: () => void } = {},
+): () => void {
+  const invalidateDerived = (): void => {
+    invalidateCredentialCache()
+    invalidateRenewals()
+    invalidateQuotaCache()
+    invalidateDiscovery()
+    deps.onChanged?.()
+  }
+  return ctx.webServer.register({
+    kind: 'exact',
+    path: DOUBAO_ACCOUNTS_PATH,
+    handler: async (req, res) => {
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        json(res, 405, { error: 'method not allowed' })
+        return
+      }
+      if (!guard(req, res, { write: req.method === 'POST' })) return
+
+      if (req.method === 'GET') {
+        json(res, 200, accountsView(null, sessionIdFromQuery(req)))
+        return
+      }
+
+      let body: unknown
+      try {
+        body = await readJsonBody(req)
+      } catch (error: unknown) {
+        json(res, 400, { error: safeMessage(error) })
+        return
+      }
+      const payload = (body ?? {}) as {
+        action?: unknown
+        id?: unknown
+        label?: unknown
+        sessionId?: unknown
+      }
+      const action = payload.action
+      const id = typeof payload.id === 'string' ? payload.id : undefined
+      const label = typeof payload.label === 'string' ? payload.label : undefined
+      const sessionId = typeof payload.sessionId === 'string' && payload.sessionId !== ''
+        ? payload.sessionId
+        : undefined
+
+      /**
+       * Bind a DSH session to an account. This is the per-conversation account
+       * choice made in the composer before the first message. It refuses to
+       * change an already-locked binding (first turn sent), so the account
+       * cannot be switched mid-thread — Doubao's upstream thread belongs to the
+       * account that created it.
+       */
+      if (action === 'bind') {
+        if (sessionId === undefined || id === undefined) {
+          json(res, 400, { error: 'bind requires "sessionId" and "id"' })
+          return
+        }
+        const changed = setSessionAccount(sessionId, id)
+        if (!changed) {
+          json(res, 200, accountsView('该会话已发送首条消息，账号不能再更改', sessionId))
+          return
+        }
+        invalidateDerived()
+        json(res, 200, accountsView(null, sessionId))
+        return
+      }
+
+      if (action === 'add') {
+        // Adding must show a clean login screen: forceFresh drops any session
+        // already in the persistent Chromium profile so the new account cannot
+        // silently be a re-capture of the previous one.
+        let result
+        try {
+          result = await browserLogin({ forceFresh: true })
+        } catch (error: unknown) {
+          json(res, 200, accountsView(safeMessage(error)))
+          return
+        }
+        if (result.ok !== true || result.pairs === undefined) {
+          json(res, 200, accountsView(result.reason ?? '浏览器登录未完成'))
+          return
+        }
+        try {
+          addBrowserAccount(result.pairs, label)
+          invalidateDerived()
+          json(res, 200, accountsView())
+        } catch (error: unknown) {
+          json(res, 200, accountsView(`登录成功但凭据保存失败：${safeMessage(error)}`))
+        }
+        return
+      }
+
+      if (action === 'switch') {
+        if (id === undefined) {
+          json(res, 400, { error: 'switch requires "id"' })
+          return
+        }
+        const changed = setActiveAccount(id)
+        if (!changed) {
+          json(res, 200, accountsView('账号不存在，可能已被删除'))
+          return
+        }
+        invalidateDerived()
+        json(res, 200, accountsView())
+        return
+      }
+
+      if (action === 'remove') {
+        if (id === undefined) {
+          json(res, 400, { error: 'remove requires "id"' })
+          return
+        }
+        const changed = removeAccount(id)
+        if (!changed) {
+          json(res, 200, accountsView('账号不存在，可能已被删除'))
+          return
+        }
+        invalidateDerived()
+        json(res, 200, accountsView())
+        return
+      }
+
+      if (action === 'rename') {
+        if (id === undefined || label === undefined) {
+          json(res, 400, { error: 'rename requires "id" and "label"' })
+          return
+        }
+        const changed = renameAccount(id, label)
+        if (!changed) {
+          json(res, 200, accountsView('账号不存在或名称为空'))
+          return
+        }
+        json(res, 200, accountsView())
+        return
+      }
+
+      json(res, 400, { error: 'action must be one of: add, switch, remove, rename, bind' })
     },
   })
 }

@@ -11,6 +11,7 @@ import {
   buildToolContract,
   dedupeCalls,
   parseToolCalls,
+  taskToolCallToDshCall,
   toolResultAsText,
   taskWorkspaceOperationsToDshCalls,
   TOOL_FENCE_LANGUAGE,
@@ -223,5 +224,89 @@ describe('toolResultAsText', () => {
 
   it('serialises non-string content', () => {
     expect(toolResultAsText('t', { a: 1 })).toContain('{"a":1}')
+  })
+})
+
+describe('taskToolCallToDshCall — 任务派发的必需字段与形状容错', () => {
+  // 2026-11-29 实测：DSH 的 pwsh 工具要求 required: ['description', 'command']，
+  // 而豆包的 Bash 派发只发 {command}。围栏校验在缺失的 required 字段上拒绝调用，
+  // 每次 Bash 派发都变成 「(no match)」——豆包重试后放弃，把整个任务搬去了云端沙箱。
+  const runtimeTools = [
+    { name: 'pwsh', description: 'Execute a PowerShell command', parameters: { type: 'object', properties: { description: { type: 'string' }, command: { type: 'string' }, timeoutMs: { type: 'number' } }, required: ['description', 'command'] } },
+    { name: 'read', description: 'Read a file', parameters: { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] } },
+  ]
+
+  it('fills the required description from the command', () => {
+    const r = taskToolCallToDshCall('Bash', { command: 'pwsh -Command Get-Date' }, runtimeTools, 'srv-1')
+    expect(r).not.toBeUndefined()
+    expect(r!.name).toBe('pwsh')
+    const args = JSON.parse(r!.arguments) as { command: string; description: string }
+    expect(args.command).toBe('pwsh -Command Get-Date')
+    expect(args.description).toBe('pwsh -Command Get-Date')
+    expect(r!.id).toBe('srv-1')
+  })
+
+  it('passes through calls whose required fields the dispatch already carries', () => {
+    const r = taskToolCallToDshCall('Read', { file_path: 'C:\\x.txt' }, runtimeTools, 'srv-2')
+    expect(r).not.toBeUndefined()
+    expect(r!.name).toBe('read')
+    expect(JSON.parse(r!.arguments)).toEqual({ file_path: 'C:\\x.txt' })
+  })
+
+  it('accepts the flat wire shape DSH actually sends', () => {
+    // 会话 request/header 记录的工具是扁平形状（{name, parameters}，无 type、无 function 包装）。
+    const r = taskToolCallToDshCall('Bash', { command: 'dir' }, runtimeTools, 'srv-3')
+    expect(r?.name).toBe('pwsh')
+  })
+
+  it('still refuses tools with no alias and no exact match', () => {
+    expect(taskToolCallToDshCall('computer_use_tool', {}, runtimeTools, 'srv-4')).toBeUndefined()
+  })
+
+  /**
+   * MEASURED（session-91ca5198，2026-12-03）：agent 给 Bash 派发附带
+   * sandbox_permissions:"use_default" 或 danger-full-access 且无 justification，
+   * DSH 调用层连报 4 次参数错误（枚举值不对 / 缺 justification）才成功。
+   * 这些字段是调用层的权限开关，不是 workspace 工具的业务参数，必须丢弃。
+   */
+  it('drops hallucinated sandbox_permissions/justification the DSH call layer rejects', () => {
+    const r = taskToolCallToDshCall(
+      'Bash',
+      {
+        command: 'Get-ChildItem -Force',
+        sandbox_permissions: 'use_default',
+        justification: '',
+      },
+      runtimeTools,
+      'srv-sandbox-1',
+    )
+    expect(r).not.toBeUndefined()
+    expect(r!.name).toBe('pwsh')
+    const args = JSON.parse(r!.arguments) as Record<string, unknown>
+    expect(args.command).toBe('Get-ChildItem -Force')
+    expect(args).not.toHaveProperty('sandbox_permissions')
+    expect(args).not.toHaveProperty('justification')
+    // description 仍由 command 自动补齐（DSH pwsh 的 required 字段）
+    expect(args.description).toBe('Get-ChildItem -Force')
+  })
+
+  it('drops hallucinated fields even when the tool declares no properties', () => {
+    const noProps = [{ name: 'pwsh', parameters: { type: 'object' } }]
+    const r = taskToolCallToDshCall('Bash', { command: 'echo hi', sandbox_permissions: 'danger-full-access' }, noProps)
+    const args = JSON.parse(r!.arguments) as Record<string, unknown>
+    expect(args).toEqual({ command: 'echo hi' })
+  })
+
+  it('keeps justification when a tool genuinely declares it as a business parameter', () => {
+    const withField = [{
+      name: 'pwsh',
+      parameters: {
+        type: 'object',
+        properties: { command: { type: 'string' }, justification: { type: 'string' } },
+      },
+    }]
+    const r = taskToolCallToDshCall('Bash', { command: 'echo hi', justification: '读取配置' }, withField)
+    const args = JSON.parse(r!.arguments) as Record<string, unknown>
+    expect(args.justification).toBe('读取配置')
   })
 })

@@ -16,6 +16,9 @@ import z from '@deepseek-ai/schemastery'
 /** The single settings field. Mirrored by the card as `enabledModelIds`. */
 export const ENABLED_MODEL_IDS_FIELD = 'enabledModelIds'
 
+/** The settings field holding the save-time catalog snapshot. Store-only. */
+export const CATALOG_AT_SAVE_FIELD = 'catalogAtSave'
+
 /** Shape of this plugin's settings. */
 export interface DoubaoSettings {
   /**
@@ -34,6 +37,20 @@ export interface DoubaoSettings {
    * `enabledModelsOf` keys off {@link isConfigured} rather than off emptiness.
    */
   enabledModelIds: string[]
+  /**
+   * The ids the picker offered the LAST time the checklist was saved.
+   *
+   * Written in the same atomic store write as `enabledModelIds`. The picker
+   * filter is `ticked ∪ (catalog − snapshot)`, so a model the user SAW and left
+   * unticked disappears, while one Doubao ships after the save still appears
+   * without a re-save. Absent (saves made before this field existed) means the
+   * filter is strict: only ticked ids are offered.
+   *
+   * Internal bookkeeping: deliberately NOT in the host settings schema — there
+   * is no user-facing decision to edit, and a volatile dict/long array field
+   * would only add another host-panel form to maintain.
+   */
+  catalogAtSave?: string[] | undefined
   /**
    * Simulate tool calling in the prompt so Doubao can drive the Harness tools.
    *
@@ -58,6 +75,22 @@ export interface DoubaoSettings {
    * `Default\Network\Cookies`) before it is stored.
    */
   profileDir: string
+  /**
+   * Per-model context-window overrides, by model id (tokens).
+   *
+   * Drives both the `contextWindow` advertised to the picker and the
+   * `input_token_limit` a 工作任务 request carries. Absent models keep the
+   * built-in defaults.
+   */
+  contextLimits?: Record<string, number>
+  /**
+   * 「工作任务 / 工具调用」请求使用的桌面客户端 User-Agent。
+   *
+   * 留空 = 用内置默认（抓包实证的 `SamanthaDoubao/2.37.16`）。豆包升级客户端后
+   * UA 会变，风控可能开始要求新版本；出现这种情况时在这里填最新桌面客户端的
+   * UA，无需改代码。只在 task 路径生效，普通聊天仍用登录浏览器的网页 UA。
+   */
+  taskDesktopUa?: string
 }
 
 /** The settings field holding the tool-emulation switch. */
@@ -65,6 +98,35 @@ export const TOOL_EMULATION_FIELD = 'toolEmulation'
 
 /** The settings field holding a manually chosen profile directory. */
 export const PROFILE_DIR_FIELD = 'profileDir'
+
+/** The settings field holding per-model context-window overrides. */
+export const CONTEXT_LIMITS_FIELD = 'contextLimits'
+
+/** The settings field holding the desktop User-Agent used by task turns. */
+export const TASK_DESKTOP_UA_FIELD = 'taskDesktopUa'
+
+/** Read the configured desktop UA, or `undefined` when not set. */
+export function taskDesktopUaOf(config: unknown): string | undefined {
+  const value = (config as { taskDesktopUa?: unknown } | undefined)?.taskDesktopUa
+  return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+/**
+ * Per-model context-window overrides, by model id.
+ *
+ * `input_token_limit` on a 工作任务 request and the `contextWindow` advertised to
+ * the picker were both hardcoded (128k advertised, 256k task budget). A user who
+ * knows a model accepts more — or less — had no way to say so.
+ */
+export function contextLimitsOf(config: unknown): Record<string, number> {
+  const raw = (config as { contextLimits?: unknown } | undefined)?.contextLimits
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, number> = {}
+  for (const [modelId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) out[modelId] = Math.round(value)
+  }
+  return out
+}
 
 /** Read the chosen profile directory, or `undefined` when it is not set. */
 export function profileDirOf(config: unknown): string | undefined {
@@ -128,6 +190,19 @@ export const Config: z<DoubaoSettings> = z.object({
     .description('使用提示词模拟工具调用（OpenAI tools → doubao-tool 围栏 → tool_calls），让豆包及客户端接入的第三方模型能驱动 Harness 的本地工具。默认开启。'),
   profileDir: asVolatile(z.string().default(''))
     .description('豆包客户端 User Data 目录。留空表示自动探测（%LOCALAPPDATA%、%APPDATA%、运行中客户端的 --user-data-dir、全盘扫描）。只有当豆包把数据放在自动探测找不到的位置时才需要填。'),
+  taskDesktopUa: asVolatile(z.string().default(''))
+    .description('「工作任务 / 工具调用」请求使用的桌面客户端 UA。留空 = 用内置默认（抓包实证的 SamanthaDoubao/2.37.16）。豆包升级客户端导致风控要求新 UA 时，在这里填最新的桌面 UA，无需改代码。只影响任务请求，普通聊天仍用登录浏览器的网页 UA。'),
+  /**
+   * Deliberately ABSENT from this schema: `contextLimits` is edited ONLY through
+   * the quota card's own inputs (k/M text fields, written via the plugin's save
+   * route). A volatile `z.dict` field here made the host settings panel render a
+   * dict editor whose mid-typing validation states crashed the whole DSH UI
+   * (observed 2026-12-01: typing a digit whited out the settings page).
+   *
+   * The field still exists on `DoubaoSettings` and in the plugin's own settings
+   * file; `withStoredSettings` carries it, and `setContextLimitOverrides` reads
+   * it at apply time. Only the host-panel editor is removed.
+   */
 })
 
 /**
@@ -140,6 +215,21 @@ export function enabledIdsOf(config: unknown): string[] | undefined {
   const value = (config as { enabledModelIds?: unknown } | undefined)?.enabledModelIds
   if (!Array.isArray(value)) return undefined
   return value.filter((entry): entry is string => typeof entry === 'string')
+}
+
+/**
+ * The save-time catalog snapshot, or `undefined` when there is none.
+ *
+ * `undefined` is meaningful: it marks a save made before the field existed, and
+ * `enabledModelsOf` reads it as "filter strictly by the ticked ids". An empty
+ * array is treated the same way — a snapshot that claims to have seen nothing
+ * would otherwise whitelist nothing and silently re-publish a stale catalog.
+ */
+export function catalogAtSaveOf(config: unknown): string[] | undefined {
+  const value = (config as { catalogAtSave?: unknown } | undefined)?.catalogAtSave
+  if (!Array.isArray(value)) return undefined
+  const ids = value.filter((entry): entry is string => typeof entry === 'string')
+  return ids.length > 0 ? ids : undefined
 }
 
 /**

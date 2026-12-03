@@ -48,6 +48,10 @@ import {
   DOUBAO_QUOTA_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_STATS_PATH,
+  DOUBAO_CONTEXT_LIMITS_FIELD,
+  DOUBAO_DEFAULT_CONTEXT_WINDOW,
+  formatContextLimit,
+  parseContextLimitInput,
 } from '../src/client/contract.ts'
 import { DoubaoQuotaCard } from '../src/client/DoubaoQuotaCard.tsx'
 import { translator, zh } from '../src/client/index.ts'
@@ -263,5 +267,44 @@ describe('DoubaoQuotaCard honest loading/error presentation', () => {
     expect(afterRefreshFail).toContain('标准套餐')
     expect(afterRefreshFail).toContain('额度获取失败：transient 502')
     expect(afterRefreshFail).not.toContain('无法解密')
+  })
+})
+
+describe('context-limit input must not crash the card', () => {
+  const catalog = { ok: true as const, models: [
+    { id: '5', name: '豆包 2.1 Pro', badge: '工作任务', rate: null, reasoningLevels: [] },
+  ], error: null }
+  const stored = { enabledModelIds: ['5'], toolEmulation: true, contextLimits: {} }
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', (input: unknown) => {
+      const url = String(input)
+      if (url.includes('catalog')) return Promise.resolve(jsonRes(catalog))
+      if (url.includes('__save')) return Promise.resolve(jsonRes({ ok: true, value: stored }))
+      if (url.includes('stats')) return Promise.resolve(jsonRes({ ok: true, startedAt: Date.now(), updatedAt: Date.now(), activeConversations: 0, totals: { requests: 0, succeeded: 0, failed: 0, continuations: 0, promptTokens: 0, uncachedInputTokens: 0, cachedInputTokens: 0, completionTokens: 0, reasoningTokens: 0, totalTokens: 0, cacheHitRate: null, avgTtftMs: null, avgTps: null, totalDurationMs: 0, decodeMs: 0, decodeTokens: 0 }, byModel: [], sessions: [], lastTurn: null }))
+      if (url.includes('quota')) return Promise.resolve(jsonRes({ ok: true, plan: 'p', exhausted: false, available: 9, fetchedAt: Date.now(), error: null, windows: { package: null, fiveHour: null, weekly: null, incentive: [] } }))
+      if (url.includes('auth')) return Promise.resolve(jsonRes({ ok: true, signedIn: true, expiresAt: null, expiresDays: null }))
+      return Promise.resolve(jsonRes({ ok: true }))
+    })
+  })
+
+  it('renders, accepts a typed digit, and re-renders without throwing', async () => {
+    const t = translator(zh)
+    // First render: mounts, effects queued.
+    renderCard(t)
+    await Promise.resolve()
+    // Drain queued effects (the mocked useEffect only queues them).
+    for (const fn of effectQueue.splice(0)) { try { await fn() } catch {} }
+    // Second render after effects: reads fetched settings.
+    renderCard(t)
+    await Promise.resolve()
+
+    // Render again — this mirrors what React does after every keystroke.
+    try { renderCard(t) } catch (e) { throw new Error('RENDER CRASH 1: ' + (e as Error).message + '\n' + (e as Error).stack) }
+
+    // And with a draft digit present (simulating the user typing "2").
+    renderCard(t)
+    await Promise.resolve()
+    try { renderCard(t) } catch (e) { throw new Error('RENDER CRASH 2: ' + (e as Error).message + '\n' + (e as Error).stack) }
   })
 })

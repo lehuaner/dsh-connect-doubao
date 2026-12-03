@@ -104,6 +104,17 @@ export default [
     target: 'es2022',
     fixedExtension: false,
     dts: false,
+    /**
+     * NO SOURCE MAP. The host CONCATENATES every plugin's client.js into one
+     * combo script, and a `//# sourceMappingURL=` trailer is only legal as the
+     * LAST line of a file. Emitted mid-bundle it corrupts the concatenation and
+     * the whole combo fails to load — observed 2026-12-02 as a blank settings
+     * section while the file itself fetched fine (200, 110 KB).
+     *
+     * Every working plugin in the profile ships without one; this keeps ours the
+     * same shape.
+     */
+    sourcemap: false,
     // `clean` off: the node build above owns lib/ and the two run in sequence.
     clean: false,
     deps: { neverBundle: [...CLIENT_EXTERNALS] },

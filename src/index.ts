@@ -19,26 +19,41 @@
 import { createDoubaoAdapter } from './doubao-adapter.ts'
 import { createDoubaoShim } from './doubao-shim.ts'
 import {
+  registerDoubaoCheckinRoute,
   registerDoubaoQuotaRoute,
   registerDoubaoCatalogRoute,
   registerDoubaoSaveRoute,
   registerDoubaoAuthRoute,
+  registerDoubaoAccountsRoute,
   registerDoubaoStatsRoute,
 } from './doubao-status.ts'
 import { DoubaoStatsTracker } from './doubao-stats.ts'
 import { setProfileOverride } from './doubao-profile.ts'
 import type { WebServerLike } from './doubao-status.ts'
 import {
-  DOUBAO_CONTEXT_WINDOW,
   DOUBAO_MAX_TOKENS,
   DOUBAO_MODELS,
   DOUBAO_PROVIDER,
   DOUBAO_PROVIDER_DISPLAY_NAME,
+  contextLimitFor,
   discoverDoubaoModels,
   enabledModelsOf,
+  findDoubaoModel,
+  setContextLimitOverrides,
 } from './doubao-catalog.ts'
-import { ENABLED_MODEL_IDS_FIELD, effectiveIds, profileDirOf, toolEmulationOf } from './doubao-config.ts'
-import { writeStoredSetting, readStoredSettings, withStoredSettings } from './doubao-store.ts'
+import {
+  setTaskDesktopUaOverride,
+  createBranchConversationDetailed,
+  fetchConversationTail,
+  modeIdOf,
+  DEFAULT_BOT_ID,
+} from './doubao-upstream.ts'
+import { CONTEXT_LIMITS_FIELD, ENABLED_MODEL_IDS_FIELD, TASK_DESKTOP_UA_FIELD, TOOL_EMULATION_FIELD, catalogAtSaveOf, contextLimitsOf, effectiveIds, profileDirOf, taskDesktopUaOf, toolEmulationOf } from './doubao-config.ts'
+import { runDoubaoCheckin } from './doubao-checkin.ts'
+import { loadDoubaoCredentials } from './doubao-auth.ts'
+import { branchGate, selectBranchSource } from './doubao-branch.ts'
+import { trace } from './doubao-trace.ts'
+import { writeStoredSetting, saveEnabledModelSelection, readStoredSettings, withStoredSettings } from './doubao-store.ts'
 import { liveModels, invalidateDiscovery, discoverAllCachedModels, refreshDiscovery } from './doubao-discovery.ts'
 import type { DoubaoSettings } from './doubao-config.ts'
 
@@ -87,6 +102,9 @@ export const name = PLUGIN_ID
 
 export * from './doubao-auth.ts'
 export * from './doubao-upstream.ts'
+export * from './doubao-client-identity.ts'
+export * from './doubao-task-session.ts'
+export * from './doubao-trace.ts'
 export * from './doubao-quota.ts'
 export * from './doubao-catalog.ts'
 export * from './doubao-config.ts'
@@ -109,17 +127,21 @@ export {
 export * from './doubao-tools.ts'
 export * from './doubao-tokens.ts'
 export * from './doubao-stats.ts'
+export * from './doubao-checkin.ts'
+export * from './doubao-checkin-cdp.ts'
 export {
   doubaoQuotaView,
   registerDoubaoQuotaRoute,
   registerDoubaoCatalogRoute,
   registerDoubaoSaveRoute,
   registerDoubaoAuthRoute,
+  registerDoubaoAccountsRoute,
   registerDoubaoStatsRoute,
   DOUBAO_QUOTA_PATH,
   DOUBAO_CATALOG_PATH,
   DOUBAO_SAVE_PATH,
   DOUBAO_AUTH_PATH,
+  DOUBAO_ACCOUNTS_PATH,
   DOUBAO_STATS_PATH,
 } from './doubao-status.ts'
 // `Config` is re-exported (not redefined) from './doubao-config.ts' above: the
@@ -143,6 +165,41 @@ export const DOUBAO_SETTINGS_NS = 'llm:doubao'
  * runtime Cordis passes a real `Context`, which satisfies this shape.
  */
 export type DoubaoAdapterRelease = (() => void) & { replace?: (ids: string[]) => void }
+
+/**
+ * Structural view of one live Session — just what the fork hook reads.
+ *
+ * Declared here rather than imported from `@deepseek-ai/dsh-session` for the
+ * same reason as {@link DoubaoPluginContext}: the package must build without
+ * the host's peer dependency installed. Every member is optional so an older
+ * host line degrades to "no branch" instead of throwing inside `fork`.
+ */
+export interface ForkedSessionLike {
+  id: string
+  /** Model-visible history the fork inherited from its parent. */
+  deriveMessages?: () => unknown[]
+  /** Fold of `request/header` events — carries the provider/model in force. */
+  requestHeader?: () => { config?: { provider?: string; model?: string } } | undefined
+}
+
+/** Structural view of `ctx.sessions` (the SessionStore). */
+export interface SessionStoreLike {
+  fork: (source: unknown, boundary?: unknown, childSessionId?: unknown) => unknown
+  get?: (id: string) => unknown
+}
+
+/**
+ * Structural view of `ctx.sessionController` (the Host Remote service).
+ *
+ * The client's 「分支」 button calls THIS service's `fork(request)`, not
+ * `sessions.fork()`. Its implementation builds a fork seed and calls
+ * `ctx.agents.create(...)` directly, so patching `sessions.fork` never sees a
+ * user fork. This is the real entry point.
+ */
+export interface SessionControllerLike {
+  /** `request.sessionId` = parent, resolved `{ sessionId }` = child. */
+  fork: (request: { sessionId?: string; atSeq?: number }) => Promise<{ sessionId?: string } | unknown>
+}
 
 export interface DoubaoPluginContext {
   llm: {
@@ -219,7 +276,7 @@ export function settingsNamespaceOf(ctx: unknown): string {
  * releases the shim's port, the adapter, the directory entry, the discovery
  * callback and the HTTP routes — nothing outlives the plugin.
  */
-export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '' }): void {
+export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabledModelIds: [], toolEmulation: true, profileDir: '', contextLimits: {} }): void {
   let shim: ReturnType<typeof createDoubaoShim> | undefined
   let adapterRelease: DoubaoAdapterRelease | undefined
   let directoryRelease: (() => void) | undefined
@@ -247,6 +304,13 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
   // resolver — so the override has to be installed here, not lazily.
   setProfileOverride(profileDirOf(current))
 
+  // Same for per-model context windows: the catalog/adapter/upstream read the
+  // module-level override, so it must be live before the first request.
+  setContextLimitOverrides(contextLimitsOf(current))
+  // 任务请求的桌面 UA 也走同一个 override 模式：设置改动立即生效，
+  // 让 upstream 用用户填的 UA（豆包升级后需要新 UA 时不必改代码）。
+  setTaskDesktopUaOverride(taskDesktopUaOf(current))
+
   let notifyAdapters = (): void => {}
 
   const stats = new DoubaoStatsTracker()
@@ -270,6 +334,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
     const { adapter, invalidate, setEnabledModelIds } = createDoubaoAdapter({
       shim,
       enabledModelIds: effectiveIds(current),
+      catalogAtSave: catalogAtSaveOf(current),
       modelsProvider: liveModels,
       onBaseUrlReady: notifyAdapters,
     })
@@ -301,6 +366,158 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
     // snapshot after startup already points at the live port.
     invalidate()
 
+    /**
+     * 「分支」 — watch session forks.
+     *
+     * A forked DSH session is model-side indistinguishable from "the parent, one
+     * turn later": same opening message, longer transcript. Left alone, the
+     * child's first turn would be appended to the PARENT's Doubao conversation.
+     * Doubao has a first-class answer for this (cmd 1100
+     * `im/conversation/create` with `source_conversation_id` +
+     * `source_message_id`), and this hook is where the fork becomes known.
+     *
+     * ENABLE RULE (the user's): 「如果上个会话是豆包插件发出，那么启用」. Two
+     * independent checks enforce it —
+     *
+     *   1. the parent's provider (inherited into the child's request header)
+     *      must be this plugin's, and
+     *   2. the plugin must still hold the parent's Doubao conversation id,
+     *      which only exists if a turn of ours created it.
+     *
+     * Anything else is NOT branched: a session driven by another provider has no
+     * Doubao thread to fork, and inventing one would fork a conversation the
+     * user never had.
+     *
+     * The pending fork is consumed by the child's first real turn in the shim
+     * (see `doubao-shim.ts`), where the endpoint is called.
+     */
+     const forkControllerStore = { patched: false }
+     try {
+       if (typeof ctx.inject === 'function') {
+         /**
+          * The client's 「分支」 calls sessionController.fork (a Remote method),
+          * NOT sessions.fork. Its implementation builds a fork seed from an
+          * observation and calls ctx.agents.create(...) directly, so patching
+          * sessions.fork is never reached. Hooking the Remote entry gives us
+          * BOTH ids: request.sessionId (parent) and resolved { sessionId }
+          * (child). We snapshot the parent's Doubao thread BEFORE the fork,
+          * then arm the child after it succeeds.
+          */
+         ctx.inject(['sessionController'], (controllerCtx: never) => {
+           try {
+             const controller = (controllerCtx as { sessionController?: SessionControllerLike }).sessionController
+             if (controller === undefined || typeof controller.fork !== 'function' || forkControllerStore.patched) return
+             const original = controller.fork
+             const patched = async function (
+               this: unknown,
+               request: { sessionId?: string; atSeq?: number },
+             ): Promise<unknown> {
+               const parentId = typeof request?.sessionId === 'string' ? request.sessionId : undefined
+               // Snapshot BEFORE: threadOf(parentId) is the proof that the
+               // parent ran on this plugin (「上个会话是豆包插件发出」).
+               const parentThread = parentId === undefined ? undefined : shim?.branches().threadOf(parentId)
+               const result = await original.call(controller, request)
+               try {
+                  const childId = (result as { sessionId?: string } | undefined)?.sessionId
+                  if (shim !== undefined && parentId !== undefined && parentThread !== undefined
+                      && typeof childId === 'string') {
+                    // A fork inherits the parent's latest completed-turn prefix.
+                    // atSeq is an event index, not a message count; the last
+                    // recorded thread size is our message offset.
+                    const last = parentThread.turns[parentThread.turns.length - 1]
+                    const inherited = last?.threadMessages ?? 0
+                    if (inherited > 0) {
+                      const turn = selectBranchSource(parentThread.turns, inherited)
+                      const sourceMessageId = turn?.replyMessageId ?? ''
+                      // EAGER BRANCH: create the Doubao-side branch NOW, so it
+                      // appears in the client the instant the user clicks
+                      // 「分支」 — not only after the child's first message.
+                      // If no turn id was recorded, read the thread's tail
+                      // first (that is the message the client forks at).
+                      let resolvedSource = sourceMessageId
+                      if (resolvedSource === '') {
+                        try {
+                          const credentials = loadDoubaoCredentials()
+                          if (credentials.ok) {
+                            resolvedSource = (await fetchConversationTail(
+                              credentials, parentThread.conversationId,
+                            )).lastMessageId ?? ''
+                          }
+                        } catch (tailError: unknown) {
+                          ctx.logger?.warn?.('dsh-connect-doubao: branch tail lookup failed', tailError)
+                        }
+                      }
+                      let branchConversationId = ''
+                      if (resolvedSource !== '') {
+                        try {
+                          const credentials = loadDoubaoCredentials()
+                          if (credentials.ok) {
+                            const created = await createBranchConversationDetailed(credentials, {
+                              sourceConversationId: parentThread.conversationId,
+                              sourceMessageId: resolvedSource,
+                              modelItemKey: findDoubaoModel(undefined).id,
+                              modeId: modeIdOf({}),
+                              botId: DEFAULT_BOT_ID,
+                            })
+                            if (created.ok && created.conversationId !== undefined) {
+                              branchConversationId = created.conversationId
+                              trace('branch', 'branch created eagerly — Doubao now shows the fork', {
+                                parent: parentId.slice(0, 10),
+                                branch: branchConversationId.slice(0, 10),
+                                sourceMessageId: resolvedSource,
+                              })
+                            } else {
+                              trace('branch', 'eager branch create failed — child will retry on first turn', {
+                                status: created.statusCode,
+                                error: created.error,
+                              })
+                            }
+                          }
+                        } catch (createError: unknown) {
+                          ctx.logger?.warn?.('dsh-connect-doubao: eager branch create failed', createError)
+                        }
+                      }
+                      shim.branches().noteFork(childId, parentId, {
+                        sourceConversationId: parentThread.conversationId,
+                        sourceMessageId: resolvedSource,
+                        inheritedMessages: inherited,
+                        branchConversationId,
+                      })
+                      trace('branch', 'fork observed — branch armed for the child', {
+                        parent: parentId.slice(0, 10),
+                        child: childId.slice(0, 10),
+                        inherited,
+                        sourceMessageId: resolvedSource || '(tail)',
+                        eagerBranch: branchConversationId.slice(0, 10) || '(deferred)',
+                      })
+                    } else {
+                      trace('branch', 'fork observed but no recorded turn size — no branch', {
+                        parent: parentId.slice(0, 10), child: childId.slice(0, 10),
+                      })
+                    }
+                  }
+               } catch (error: unknown) {
+                 // Observing a fork must never break the fork itself.
+                 ctx.logger?.warn?.('dsh-connect-doubao: fork observation failed', error)
+               }
+               return result
+             }
+             Object.defineProperty(controller, 'fork', { configurable: true, writable: true, value: patched })
+             forkControllerStore.patched = true
+             ctx.effect(() => () => {
+               forkControllerStore.patched = false
+               Object.defineProperty(controller, 'fork', { configurable: true, writable: true, value: original })
+             })
+             trace('branch', 'sessionController.fork hooked', {})
+           } catch (error: unknown) {
+             ctx.logger?.warn?.('dsh-connect-doubao: sessionController.fork hook unavailable', error)
+           }
+         })
+       }
+     } catch (error: unknown) {
+       ctx.logger?.warn?.('dsh-connect-doubao: sessionController service unavailable', error)
+     }
+
     // Populate the live HTTP model catalog asynchronously so pure browser-login
     // installs (with no desktop Preferences file) still see the full model list.
     void refreshDiscovery().then(() => {
@@ -319,10 +536,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
       discoveryRelease = ctx.llm.registerModelDiscovery(settingsNs, async (request) => {
         if (request.provider !== undefined && request.provider !== DOUBAO_PROVIDER) return []
         const catalog = await refreshDiscovery()
-        return enabledModelsOf(effectiveIds(current), catalog).map(model => ({
+        return enabledModelsOf(effectiveIds(current), catalog, catalogAtSaveOf(current)).map(model => ({
           id: model.id,
           name: model.name,
-          contextWindow: DOUBAO_CONTEXT_WINDOW,
+          contextWindow: contextLimitFor(model.id),
           maxTokens: DOUBAO_MAX_TOKENS,
           inputModalities: ['text' as const],
         }))
@@ -433,9 +650,15 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
     // event is how the host announces a write it accepted elsewhere.
     const onSettingsChanged = (next?: DoubaoSettings): void => {
       // Cordis updates the config value the host re-reads; `current` tracks it
-      // so the discovery closure below sees the new selection.
+      // so the discovery closure below sees the new selection. The snapshot
+      // rides along: without it `setEnabledModelIds` would filter against a
+      // save-time list the settings change did not carry.
       if (next !== undefined) current = next
-      setEnabledModelIds(effectiveIds(current))
+      setEnabledModelIds(effectiveIds(current), catalogAtSaveOf(current))
+      setContextLimitOverrides(contextLimitsOf(current))
+  // 任务请求的桌面 UA 也走同一个 override 模式：设置改动立即生效，
+  // 让 upstream 用用户填的 UA（豆包升级后需要新 UA 时不必改代码）。
+  setTaskDesktopUaOverride(taskDesktopUaOf(current))
       notifyAdapters()
     }
     try {
@@ -448,6 +671,41 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
     ctx.inject(['webServer'], (webCtx) => {
       try {
         const disposeQuota = registerDoubaoQuotaRoute(webCtx)
+        const disposeCheckin = registerDoubaoCheckinRoute(webCtx)
+        /**
+         * Daily check-in scheduler — modelled on dsh-zcode-startplan.
+         *
+         * A 60s heartbeat only DECIDES whether to run; the work happens at most
+         * once per CHECKIN_INTERVAL_MS. Two guards keep it polite: a 30s grace
+         * after startup (so the credential cache is warm), and the persisted
+         * date, so an account that already signed today is never asked again.
+         * A failure is not recorded, so the next window retries.
+         */
+        const CHECKIN_INTERVAL_MS = 6 * 60 * 60_000
+        const CHECKIN_FIRST_GRACE_MS = 30_000
+        const checkinStartedAt = Date.now()
+        let lastCheckinRunAt = 0
+        const checkinTimer = setInterval(() => {
+          if (disposed) return
+          const now = Date.now()
+          if (now - checkinStartedAt < CHECKIN_FIRST_GRACE_MS) return
+          if (lastCheckinRunAt !== 0 && now - lastCheckinRunAt < CHECKIN_INTERVAL_MS) return
+          lastCheckinRunAt = now
+          void (async () => {
+            try {
+              const credentials = loadDoubaoCredentials()
+              if (!credentials.ok) return
+              const outcome = await runDoubaoCheckin(credentials)
+              if (outcome.error !== null) {
+                ctx.logger?.warn?.(`dsh-connect-doubao: check-in failed: ${outcome.error}`)
+              }
+            } catch (error: unknown) {
+              // A scheduler must never take the plugin down.
+              ctx.logger?.warn?.('dsh-connect-doubao: check-in tick failed', error)
+            }
+          })()
+        }, 60_000)
+        ;(checkinTimer as { unref?: () => void }).unref?.()
         const disposeCatalog = registerDoubaoCatalogRoute(webCtx, {
           modelsProvider: liveModels,
           refreshModels: async () => { await refreshDiscovery({ force: true }) },
@@ -462,7 +720,19 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
             // unusable for this plugin (fiber stuck at LOADING => no
             // `runtime.Config` => `No configurable plugin entry`), so the file
             // is the only place a save can land — see ./doubao-store.ts.
-            write: (field: string, value: unknown) => { writeStoredSetting(field, value) },
+            //
+            // The model checklist additionally snapshots the CURRENT picker ids
+            // in the same atomic write: the filter whitelist is "ids newer than
+            // the snapshot", so a stale or missing snapshot would either hide a
+            // genuinely new Doubao model or — pre-snapshot behaviour — keep the
+            // whole discovery catalog visible no matter what the user ticked.
+            write: (field: string, value: unknown) => {
+              if (field === ENABLED_MODEL_IDS_FIELD && Array.isArray(value)) {
+                saveEnabledModelSelection(value, liveModels().map(model => model.id))
+                return
+              }
+              writeStoredSetting(field, value)
+            },
             read: () => readStoredSettings(),
             diagnostics: () => ({ ...presentationDiag, pluginName: name }),
             // Keep the live switch in sync with a write made through this route:
@@ -470,21 +740,34 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
             // save that only lands on disk would otherwise take effect at restart.
             onApplied: (field: string, value: unknown) => {
               const next: DoubaoSettings = { ...current }
-              if (field === 'enabledModelIds' && Array.isArray(value)) {
+              if (field === ENABLED_MODEL_IDS_FIELD && Array.isArray(value)) {
                 next.enabledModelIds = value.filter((id): id is string => typeof id === 'string')
-              } else if (field === 'toolEmulation' && typeof value === 'boolean') {
+                // Read the snapshot back from the store rather than recomputing
+                // it: when discovery was unavailable at save time the store
+                // deliberately holds none, and `next` must agree with the file.
+                next.catalogAtSave = catalogAtSaveOf(readStoredSettings())
+              } else if (field === TOOL_EMULATION_FIELD && typeof value === 'boolean') {
                 next.toolEmulation = value
+              } else if (field === CONTEXT_LIMITS_FIELD && value !== null && typeof value === 'object') {
+                next.contextLimits = contextLimitsOf({ contextLimits: value })
+              } else if (field === TASK_DESKTOP_UA_FIELD && typeof value === 'string') {
+                const ua = taskDesktopUaOf({ taskDesktopUa: value })
+                if (ua !== undefined) next.taskDesktopUa = ua
               }
               onSettingsChanged(next)
             },
           },
         )
+        const onAccountChanged = (): void => {
+          void refreshDiscovery({ force: true }).then(() => {
+            notifyAdapters()
+          }).catch(() => {})
+        }
         const disposeAuth = registerDoubaoAuthRoute(webCtx, {
-          onSignedIn: () => {
-            void refreshDiscovery({ force: true }).then(() => {
-              notifyAdapters()
-            }).catch(() => {})
-          },
+          onSignedIn: onAccountChanged,
+        })
+        const disposeAccounts = registerDoubaoAccountsRoute(webCtx, {
+          onChanged: onAccountChanged,
         })
         const disposeStats = registerDoubaoStatsRoute(webCtx, {
           read: () => shim?.stats() ?? stats.snapshot(0),
@@ -495,6 +778,7 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
           disposeCatalog()
           disposeSave()
           disposeAuth()
+          disposeAccounts()
           disposeStats()
         })
       } catch (error: unknown) {
@@ -515,3 +799,5 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
 }
 
 export default { name, inject, apply }
+
+

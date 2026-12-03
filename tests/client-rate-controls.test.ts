@@ -26,6 +26,8 @@ vi.mock('react', async () => {
     },
     useEffect: () => {},
     useLayoutEffect: () => {},
+    useCallback: <T>(fn: T) => fn,
+    useMemo: <T>(fn: () => T) => fn(),
     useRef: (initial: unknown) => ({ current: initial }),
     useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
   }
@@ -177,7 +179,9 @@ describe('DoubaoModelOptionLabel (conversation.input.model.label)', () => {
       }),
     )
     expect(optionTree.texts.join(' ')).toContain('Doubao Seed 2.1 Lite')
-    expect(optionTree.texts.join(' ')).toContain('限时优惠 0.01x')
+    // The pill shows the multiplier only; the campaign label stays in the tooltip.
+    expect(optionTree.texts.join(' ')).toContain('0.01x')
+    expect(optionTree.texts.join(' ')).not.toContain('限时优惠')
     const promoEl = optionTree.elements.find((el) => el.props.className === 'dbq-picker-rate dbq-picker-rate-promo')
     expect(promoEl).toBeDefined()
 
@@ -278,7 +282,10 @@ describe('DoubaoComposerRateControl (conversation.input.right)', () => {
     }
 
     const closed = renderControl()
-    expect(closed.texts.join(' ')).toContain('倍率 限时优惠 0.01x')
+    // The pill names the model AND its multiplier: the user asked for
+    // 「名称 + 倍率」 so the number is readable without looking back at the
+    // selector. Verified against the rendered label text.
+    expect(closed.texts.join(' ')).toContain('Doubao Seed 2.1 Lite · 0.01x')
     expect(closed.elements.some((el) => el.props.className === 'dbq-rate-popover')).toBe(false)
     const triggerBtn = closed.elements.find((el) =>
       typeof el.props.className === 'string' && el.props.className.includes('dbq-rate-trigger'),
@@ -293,7 +300,9 @@ describe('DoubaoComposerRateControl (conversation.input.right)', () => {
     expect(opened.texts.join(' ')).toContain('豆包模型倍率')
     expect(opened.texts.join(' ')).toContain('Doubao Seed 2.1 Pro')
     expect(opened.texts.join(' ')).toContain('0.65x')
-    expect(opened.texts.join(' ')).toContain('限时优惠 0.01x')
+    expect(opened.texts.join(' ')).toContain('0.01x')
+    // The campaign label no longer renders in the pills: only the multiplier does.
+    expect(opened.texts.join(' ')).not.toContain('限时优惠')
     expect(opened.texts.join(' ')).toContain('当前')
     expect(opened.texts.join(' ')).toContain(zh['models.rateNote'])
 
@@ -312,7 +321,8 @@ describe('DoubaoComposerRateControl (conversation.input.right)', () => {
         t: tEn,
       }),
     )
-    expect(tree.texts.join(' ')).toContain('Rate 0.65x')
+    // English locale keeps the same 名称 · 倍率 shape.
+    expect(tree.texts.join(' ')).toContain('Doubao Seed 2.1 Pro · 0.65x')
   })
 })
 

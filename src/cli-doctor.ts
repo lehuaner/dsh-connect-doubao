@@ -25,7 +25,8 @@ import {
   listDoubaoProfiles,
   PROFILE_ENV,
 } from './doubao-auth.ts'
-import { probeAccount, clearRiskCircuit, classifyDoubaoFailure, DoubaoUpstreamError } from './doubao-upstream.ts'
+import { probeAccount, clearRiskCircuit, classifyDoubaoFailure, DoubaoUpstreamError, localTaskRuntimeAvailable } from './doubao-upstream.ts'
+import { readClientIdentity } from './doubao-client-identity.ts'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -139,7 +140,37 @@ export async function runDoctor(): Promise<DoctorReport> {
     }
   }
 
-  // ---- 3. account -----------------------------------------------------
+  // ---- 3. desktop client identity --------------------------------------
+  // The 「工作任务」 runtime is registered by the DESKTOP app against its own
+  // device id. Without the client this plugin cannot host a task at all, so it
+  // is reported as its own check — a `skip` here means tasks will not run, not
+  // that something is broken about the install.
+  {
+    const client = readClientIdentity()
+    if (client?.deviceId === undefined) {
+      checks.push({
+        name: 'client',
+        status: 'skip',
+        detail: '未检测到豆包桌面客户端：对话可用，「工作任务」不可用（服务端只把任务派给已注册的客户端）',
+      })
+    } else {
+      checks.push({
+        name: 'client',
+        status: 'ok',
+        detail: `桌面客户端身份已就绪；device=${client.deviceId}`
+          + `${client.deviceName === undefined ? '' : `，设备名=${client.deviceName}`}`
+          + `${client.appVersion === undefined ? '' : `，版本=${client.appVersion}`}`,
+        data: {
+          deviceId: client.deviceId,
+          deviceName: client.deviceName ?? null,
+          appVersion: client.appVersion ?? null,
+          taskRuntimeAvailable: localTaskRuntimeAvailable(),
+        },
+      })
+    }
+  }
+
+  // ---- 4. account -----------------------------------------------------
   if (!credentials.ok) {
     checks.push({ name: 'account', status: 'skip', detail: 'no credentials' })
   } else {

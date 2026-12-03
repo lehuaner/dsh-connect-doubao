@@ -176,7 +176,19 @@ function parseCallJsonList(
       rejected ||= !strictKeys
       continue
     }
-    const declared = declaredTools.find((tool) => tool.type === 'function' && tool.function?.name === single.name)
+    /**
+     * Accept BOTH declared shapes — nested `function.name` and flat `name`.
+     * The allow-list check must agree with the dispatcher's own tolerance, or a
+     * profile that ships the flat form rejects every call here after the
+     * dispatcher already matched it.
+     */
+    const declared = declaredTools.find((tool) => {
+      if (tool.type !== undefined && tool.type !== 'function') return false
+      const nested = tool.function?.name
+      if (typeof nested === 'string' && nested === single.name) return true
+      const flat = (tool as { name?: unknown }).name
+      return typeof flat === 'string' && flat === single.name
+    })
     if (declared === undefined) {
       rejected = true
       continue
@@ -473,6 +485,233 @@ export function taskWorkspaceOperationsToDshCalls(input: unknown, declaredTools:
     return { calls: [], reason: '当前 DSH 请求没有声明支持追加语义的写文件工具。' }
   }
   return { calls: [], reason: '这组工作任务操作不属于已支持的安全映射。' }
+}
+
+/**
+ * Doubao's task-agent tool names and the DSH tool each one maps onto.
+ *
+ * The task agent names tools in its OWN vocabulary (`Bash`, `Read`, `Write`,
+ * `Edit`, `Glob`, `Grep`, `WebFetch`, `TodoWrite` — the Claude-Code-shaped set it
+ * was trained on). A DSH install declares different names (`bash`, `read`,
+ * `write_file`, `edit`, …), and which of them exist depends on the profile. So a
+ * name is resolved in two steps: an alias table for the families that differ in
+ * spelling, then a case-insensitive exact match. Nothing is guessed beyond that —
+ * an unmatched name is refused rather than approximated onto a similar tool.
+ *
+ * `pwsh` closes the Windows gap: DSH declares `pwsh` (its PowerShell tool) and
+ * NOT `bash` on Windows, while the task agent only ever dispatches `Bash`. The
+ * agent's 「Bash」 commands on Windows are plain shell lines either way — the
+ * captured client ran `Get-CimInstance …` through its own `Bash` tool — so
+ * routing them to `pwsh` is the correct execution, not an approximation.
+ */
+const TASK_TOOL_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  bash: ['bash', 'ops_bash', 'run_command', 'shell', 'execute_command', 'terminal', 'run_code', 'pwsh'],
+  shell: ['bash', 'ops_bash', 'run_command', 'shell', 'execute_command', 'terminal', 'pwsh'],
+  read: ['read', 'read_file', 'ops_read_file', 'view_file'],
+  write: ['write', 'write_file', 'ops_write_file', 'create_file'],
+  edit: ['edit', 'edit_file', 'str_replace_file', 'apply_patch', 'update_file'],
+  multiedit: ['edit', 'edit_file', 'apply_patch'],
+  glob: ['glob', 'find_files', 'file_search'],
+  grep: ['grep', 'search_files', 'ripgrep'],
+  ls: ['bash', 'ops_bash', 'run_command', 'shell', 'pwsh', 'list_directory'],
+  list: ['bash', 'ops_bash', 'run_command', 'shell', 'pwsh', 'list_directory'],
+  webfetch: ['webfetch', 'web_fetch', 'fetch_url'],
+  websearch: ['websearch', 'web_search', 'search_web'],
+  todowrite: ['todowrite', 'todo_write', 'write_todos'],
+}
+
+/** Lower-case, strip separators: `read_file` and `ReadFile` compare equal. */
+function normalizeToolName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, '')
+}
+
+/**
+ * Turn one `tool_call` from a 「工作任务」 into a DSH call.
+ *
+ * ARGUMENT NAMES ARE NORMALISED FOR THE COMMON PAIRS. The task agent sends
+ * `{file_path, content}` for a write and `{file_path, old_string, new_string}`
+ * for an edit, which is what `write_file`/`edit` already declare — but a DSH
+ * profile may spell them `path`/`file_path` or `old_str`/`new_str`, so the keys
+ * are re-pointed at whatever the declared schema actually lists. Only keys the
+ * tool declares are forwarded; anything extra is dropped, because a rejected
+ * unknown argument is a worse outcome than a smaller call.
+ *
+ * Returns `undefined` when nothing matches, which the caller must report as an
+ * error — never as success.
+ */
+/**
+ * Diagnose WHY a dispatch did not map, for the trace.
+ *
+ * Returns the alias candidates for the tool name and whether each one is
+ * present in the declared list (by normalised name). A runtime failure with a
+ * correct-looking declared list is only diagnosable when the log shows which
+ * alias was expected and which was actually available.
+ */
+export function debugToolMapping(
+  name: string,
+  declaredTools: readonly InboundTool[],
+): { usableCount: number; aliases: Array<{ alias: string; declared: boolean }> } {
+  const target = normalizeToolName(name)
+  const aliases = TASK_TOOL_ALIASES[target] ?? []
+  const nameOf = (tool: InboundTool): string =>
+    typeof tool.function?.name === 'string' && tool.function.name !== ''
+      ? tool.function.name
+      : typeof (tool as { name?: unknown }).name === 'string'
+        ? (tool as { name: string }).name
+        : ''
+  const usable = declaredTools.filter(
+    (tool) => (tool.type === undefined || tool.type === 'function') && nameOf(tool) !== '',
+  )
+  return {
+    usableCount: usable.length,
+    aliases: aliases.map((alias) => ({
+      alias,
+      declared: usable.some((tool) => normalizeToolName(nameOf(tool)) === normalizeToolName(alias)),
+    })),
+  }
+}
+
+export function taskToolCallToDshCall(
+  name: string,
+  args: Record<string, unknown>,
+  declaredTools: readonly InboundTool[],
+  /**
+   * The SERVER's `tool_call.id`, when the caller has one.
+   *
+   * This id is what `upload_tool_call_result` must echo back. `parseToolCalls`
+   * mints its own `call_<ts>_<n>` placeholder, and submitting THAT id upstream
+   * was rejected — the server had never issued it — so the result was refused,
+   * the task stalled, and the same tool was dispatched again. Passing the real
+   * id through keeps the round trip closed.
+   */
+  serverToolCallId?: string,
+): EmulatedToolCall | undefined {
+  /**
+   * Tolerate BOTH wire shapes.
+   *
+   * The OpenAI shape is `{type:'function', function:{name,…}}`; a DSH release may
+   * equally send the flat `{name,…}` form (the session's own request/header
+   * records store exactly that flat shape). Matching against the nested form
+   * only would silently drop EVERY tool — every dispatch answered 「no match」 —
+   * with nothing but the tool count to tell why.
+   */
+  const toolName = (tool: InboundTool): string =>
+    typeof tool.function?.name === 'string' && tool.function.name !== ''
+      ? tool.function.name
+      : typeof (tool as { name?: unknown }).name === 'string'
+        ? (tool as { name: string }).name
+        : ''
+  const usable = declaredTools.filter(
+    (tool) =>
+      (tool.type === undefined || tool.type === 'function') && toolName(tool) !== '',
+  )
+  if (usable.length === 0) return undefined
+
+  const target = normalizeToolName(name)
+  const aliases = TASK_TOOL_ALIASES[target] ?? []
+  const pick = (candidate: string): InboundTool | undefined =>
+    usable.find((tool) => normalizeToolName(toolName(tool)) === normalizeToolName(candidate))
+  // Alias order is preference order: `bash` before `run_code`, so a shell command
+  // lands on the shell tool rather than being wrapped in a program.
+  let chosen: InboundTool | undefined
+  for (const candidate of aliases) {
+    const hit = pick(candidate)
+    if (hit !== undefined) { chosen = hit; break }
+  }
+  // Exact (normalised) name as the last resort, so a profile that already uses
+  // `Bash`/`Read` keeps working without an alias entry.
+  chosen ??= pick(name)
+  if (chosen === undefined) return undefined
+
+  const resolvedName = toolName(chosen)
+  if (resolvedName === '') return undefined
+  const fnParameters = chosen.function?.parameters as { properties?: unknown; required?: unknown } | undefined
+  const flatParameters = (chosen as { parameters?: { properties?: unknown; required?: unknown } | undefined }).parameters
+  const parametersSource = fnParameters ?? flatParameters
+  const properties = isJsonObject(parametersSource?.properties)
+    ? parametersSource.properties as Record<string, unknown>
+    : {}
+
+  // Re-point the well-known argument names at whatever this schema declares.
+  const rename: Readonly<Record<string, readonly string[]>> = {
+    command: ['command', 'cmd', 'script', 'code'],
+    file_path: ['file_path', 'path', 'filepath', 'filename'],
+    path: ['path', 'file_path', 'filepath'],
+    content: ['content', 'text', 'data', 'new_string', 'new_str'],
+    old_string: ['old_string', 'old_str', 'old_text', 'search'],
+    new_string: ['new_string', 'new_str', 'new_text', 'replace'],
+    pattern: ['pattern', 'query', 'regex'],
+    url: ['url', 'uri'],
+    description: ['description', 'summary'],
+  }
+  /**
+   * 豆包任务 agent 臆造出来的 DSH 专属字段，必须在这里拦掉。
+   *
+   * MEASURED（session-91ca5198，2026-12-03）：Claude-Code 系的 agent 给 `Bash`
+   * 派发附带 `sandbox_permissions`，而且值也不对：
+   *   `sandbox_permissions:"use_default"`  → `"must be one of [workspace-write, danger-full-access]"`
+   *   `sandbox_permissions:"danger-full-access"`（无 justification）→ `"requires a justification"`
+   * 同一条命令因此连错 4 次才成功，白白浪费工具轮次和额度。
+   *
+   * 这些字段属于 DSH 的**调用层**（权限提升），不是某个 workspace 工具的
+   * 业务参数：它们不会出现在工具的 `properties` 里，agent 却从训练里学会了
+   * 带上它们。透传给宿主只会得到校验错误；真正的沙箱权限由 DSH 会话预设
+   * 决定，不由模型决定。所以无条件丢弃，且优先于下面的 schema 过滤
+   *（`declared.length === 0` 分支以前会把它们原样放行）。
+   */
+  const HALLUCINATED_DSH_FIELDS = new Set(['sandbox_permissions', 'justification'])
+  const declared = Object.keys(properties)
+  const forwarded: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(args)) {
+    // 只在工具 schema 没有声明该字段时才当作臆造字段丢弃。
+    // 若某个工具真的把 justification 放进 properties（合法业务参数），保留它。
+    if (HALLUCINATED_DSH_FIELDS.has(key) && !declared.includes(key)) continue
+    if (declared.length === 0) { forwarded[key] = value; continue }
+    if (declared.includes(key)) { forwarded[key] = value; continue }
+    const candidates = rename[key] ?? []
+    const renamed = candidates.find((candidate) => declared.includes(candidate))
+    if (renamed !== undefined) forwarded[renamed] = value
+    // Not declared and not renamable: dropped. The host would reject it anyway.
+  }
+
+  /**
+   * Fill required fields the Doubao agent CANNOT know about.
+   *
+   * DSH's tool schemas may require fields the server's tool contract does not
+   * carry — measured 2026-11-29: the pwsh tool requires `description` (a UI
+   * label), but Doubao's `Bash` dispatch sends only `{command}`. The fence
+   * validation then rejected the call on the missing required field, and every
+   * Bash dispatch ended 「(no match)」 — the agent retried, gave up, and moved
+   * the whole task to its cloud sandbox.
+   *
+   * The honest default for a missing `description` is the command itself. Other
+   * missing required fields are left absent: the host reports the error and the
+   * agent adapts, which is better than a guessed value.
+   */
+  const fnRequired = parametersSource?.required
+  if (Array.isArray(fnRequired)) {
+    for (const key of fnRequired) {
+      if (typeof key !== 'string' || key in forwarded) continue
+      if (key === 'description') {
+        const cmd = typeof forwarded.command === 'string' ? forwarded.command : ''
+        forwarded.description = cmd.slice(0, 100) || '由豆包工作任务派发'
+      }
+    }
+  }
+
+  /**
+   * Built DIRECTLY, not through the `parseToolCalls` fence round-trip.
+   *
+   * The round-trip re-validates the call against the declared schema — correct
+   * for the chat path (the model saw the contract) but wrong here: the Doubao
+   * agent never saw DSH's schema, and its tool contract differs (required
+   * fields, argument names). The alias resolution and the forwarding above are
+   * the validation for this path.
+   */
+  const id = typeof serverToolCallId === 'string' && serverToolCallId !== ''
+    ? serverToolCallId
+    : 'call_' + Date.now()
+  return { id, name: resolvedName, arguments: JSON.stringify(forwarded) }
 }
 
 export function dedupeCalls(calls: readonly EmulatedToolCall[]): EmulatedToolCall[] {
