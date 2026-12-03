@@ -864,32 +864,35 @@ function revokeSession(): void {
  */
 export function createRequestLifecycle(
   res: ServerResponse,
-  options: { idleMs?: number; onCancel?: () => void } = {},
+  options: { idleMs?: number; onCancel?: () => void; ignoreTransportClose?: boolean } = {},
 ): { signal: AbortSignal; onActivity: () => void; clientGone: () => boolean; release: () => void } {
   const idleMs = options.idleMs ?? DOUBAO_STREAM_IDLE_TIMEOUT_MS
   const onCancel = options.onCancel
+  /**
+   * task 路径专用：忽略 res.close/socket.close 作为取消信号。
+   *
+   * keep-alive 下 DSH 的连续 task 请求共享一个 TCP socket：前一个请求 end
+   * 后 socket 回收，正在处理的后一个请求会收到 `res.close
+   * {writableEnded:false, destroyed:true}`，但客户端并没有 abort（trace 里
+   * 没有 request aborted）。若把它当取消，会误中断豆包服务端任务，表现为
+   * 任务莫名停止、DSH 又重发同样消息。task 的取消改由 req.aborted 和
+   * orphan timer 负责。默认 false 保留通用 lifecycle 语义。
+   */
+  const ignoreTransportClose = options.ignoreTransportClose === true
   const abort = new AbortController()
   let gone = false
   const onClose = (): void => {
-    /**
-     * `res.close` is NOT a reliable cancellation signal in a task loop.
-     *
-     * MEASURED 2026-12-03 13:58:33：DSH 的两个连续 task 请求复用了同一个 TCP
-     * socket。第一个请求正常 end 后 socket 被回收关闭，正在处理中的第二个请求
-     * 随即收到 `response close {writableEnded:false, destroyed:true}` —— 客户端
-     * 根本没有 abort（trace 里没有 "request aborted"），但旧代码把这个 close
-     * 当成 "client gone"，abort 了 upstream 并发 breakStreamMessage，把豆包
-     * 服务端任务中断。表现：豆包那边任务突然不做，DSH 重试又发一遍同样的话。
-     *
-     * 真正的客户端取消由 `res.req.on('aborted')` 捕获（下面），那是 DSH
-     * 主动 abort fetch 的明确信号。res.close/socket.close 只记诊断，不触发取消。
-     * 轮次之间（task park 后）的用户停止由 orphan timer 兜底。
-     */
-    trace('lifecycle', 'response close', {
-      writableEnded: res.writableEnded,
-      destroyed: res.destroyed,
-      note: 'res.close is not a cancellation signal; req.aborted / orphan timer are',
-    })
+    trace('lifecycle', 'response close', { writableEnded: res.writableEnded, destroyed: res.destroyed })
+    if (res.writableEnded) return
+    if (ignoreTransportClose) {
+      trace('lifecycle', 'response close ignored (task shared-socket)', { destroyed: res.destroyed })
+      return
+    }
+    if (gone) return
+    gone = true
+    trace('lifecycle', 'client gone — aborting upstream')
+    if (onCancel !== undefined) onCancel()
+    abort.abort()
   }
   res.on('close', onClose)
   /**
@@ -929,15 +932,11 @@ export function createRequestLifecycle(
    * it decides from the SUSPENDED TASK state whether this was a stop.
    */
   const onSocketClose = (): void => {
-    /**
-     * socket 是 keep-alive 共享的：一个请求 end 后回收 socket，会连带关闭同一
-     * socket 上其它还在处理的请求。所以 socket close 不能作为取消信号（见
-     * onClose 的实测注释）。只记诊断；取消由 req.aborted / orphan timer 负责。
-     */
-    trace('lifecycle', 'socket closed', {
-      writableEnded: res.writableEnded,
-      note: 'shared socket close is not a cancellation signal',
-    })
+    if (ignoreTransportClose) return
+    if (gone) return
+    gone = true
+    trace('lifecycle', 'socket closed')
+    if (onCancel !== undefined) onCancel()
   }
   res.socket?.on('close', onSocketClose)
 
@@ -2364,6 +2363,9 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // Both chat paths share this: an abort reaches the upstream socket, and
       // a stream that stops sending is given up on instead of held forever.
       const { signal, onActivity, clientGone } = createRequestLifecycle(res, {
+        // task 轮次共享 keep-alive socket：res.close/socket.close 不代表取消。
+        // 取消只由 req.aborted（下面）与 park 后的 orphan timer 负责。
+        ignoreTransportClose: isTaskTurn,
         /**
          * The socket closed while a task was suspended: the user stopped it.
          *
