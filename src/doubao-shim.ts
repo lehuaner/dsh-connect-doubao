@@ -982,22 +982,6 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    */
   const liveReplies = new Map<string, { conversationId: string; replyMessageId: string }>()
   /**
-   * 每个 session 最近一次请求到达的时间。
-   *
-   * socket close 不等于"用户停止"：一个正常结束的 task leg（返回 tool_calls、
-   * writableEnded=true）之后 socket 也会按 keep-alive 回收关闭，紧接着 DSH
-   * 执行工具并发来下一次请求。旧实现把这种正常 close 也当成取消，向豆包发了
-   * `breakStreamMessage`，把服务端任务中断 —— trace 铁证：每次 socket close
-   * 都有 `breaking server reply ... break result {ok:true}`，表现就是长任务
-   * 跑几步后卡在"继续处理任务中"。
-   *
-   * 用"close 后短时间内有没有新请求"来区分：有新请求 = 正常轮次切换，不中断；
-   * 没有新请求 = 用户真的停止，才中断服务端。
-   */
-  const lastRequestAt = new Map<string, number>()
-  const SOCKET_CLOSE_GRACE_MS = 1500
-
-  /**
    * Interrupt the server when a suspended task is abandoned.
    *
    * WHY THIS IS NEEDED. A stop does not reach this process as a cancellation:
@@ -2061,7 +2045,6 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        * chat, and the suspended task would be orphaned.
        */
       const pending = pendingTasks.get(sessionKey)
-      if (sessionKey !== undefined) lastRequestAt.set(sessionKey, Date.now())
       trace('shim', 'request arrived', {
         isTaskTurn,
         hasPending: pending !== undefined,
@@ -2380,14 +2363,23 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
          */
         onCancel: () => {
           /**
-           * The reply handle can come from either place:
+           * SOCKET CLOSE MUST NEVER BREAK THE SERVER TASK.
            *
-           *   - the SUSPENDED task, when the stop lands between legs, or
-           *   - the LIVE map, when it lands during the first leg — before the
-           *     task has parked, which is the common case because a turn spends
-           *     ~800 ms starting up and polling before it dispatches a tool.
+           * A normal task leg ENDS its HTTP response with tool_calls
+           * (`writableEnded=true`), and the socket then closes as keep-alive
+           * teardown. That is NOT a user stop — DSH is busy executing the tool
+           * and will send the next request seconds later. Breaking here kills
+           * the live upstream task; trace 铁证：每次正常 leg 结束都触发
+           * `breaking server reply ... break result {ok:true}`，于是 next seq
+           * 不再下发，长任务卡在"继续处理任务中"，用户会话连 completion 的
+           * ack 都拿不到（710010702 空转）。
            *
-           * Reading only the pending entry missed every early stop.
+           * 用户真正的停止由 `scheduleOrphanBreak` 检测：task park 后启动一个
+           * 定时器，只有超过 ORPHAN_BREAK_MS 仍无后续请求（说明 DSH 不再回调）
+           * 才发 breakStreamMessage。那是唯一可靠的"放弃任务"信号，socket
+           * close 不能替代它 —— 两者在正常情况下无法区分。
+           *
+           * 所以这里只记录诊断，不做任何中断。
            */
           trace('shim', 'CANCEL-PROBE', {
             hasPending: pendingTasks.get(sessionKey) !== undefined,
@@ -2395,57 +2387,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
             writableEnded: res.writableEnded,
             destroyed: res.destroyed,
             socketDestroyed: res.socket?.destroyed === true,
-          })
-          const key = sessionKey ?? ''
-          const suspended = pendingTasks.get(sessionKey) ?? liveReplies.get(key)
-          if (suspended === undefined) return
-          if (suspended.replyMessageId === '' || suspended.conversationId === '') return
-          /**
-           * 正常结束的 task leg（writableEnded=true）之后 socket close 是常规
-           * keep-alive 回收，几秒内 DSH 执行完工具就会发来下一次请求。延迟一个
-           * 宽限期再判断：期间有新请求说明任务在继续，绝不中断服务端。
-           */
-          if (res.writableEnded && sessionKey !== undefined) {
-            const atClose = Date.now()
-            setTimeout(() => {
-              const last = lastRequestAt.get(sessionKey) ?? 0
-              if (last > atClose) {
-                trace('shim', 'socket close was a normal leg switch — no break', {
-                  conv: suspended.conversationId.slice(0, 10),
-                })
-                return
-              }
-              trace('shim', 'cancel on socket close — breaking server reply', {
-                conv: suspended.conversationId.slice(0, 10),
-                reply: suspended.replyMessageId.slice(0, 12),
-              })
-              void breakStreamMessage(credentials, {
-                conversationId: suspended.conversationId,
-                replyMessageId: suspended.replyMessageId,
-              }).then((ok) => { trace('shim', 'socket-close break result', { ok }) })
-            }, SOCKET_CLOSE_GRACE_MS).unref?.()
-            return
-          }
-          trace('shim', 'cancel on socket close — breaking server reply', {
-            conv: suspended.conversationId.slice(0, 10),
-            reply: suspended.replyMessageId.slice(0, 12),
-          })
-          /**
-           * The pending entry is NOT cleared here.
-           *
-           * Clearing it made the next request arrive with `hasPending:
-           * false`, so the shim opened a BRAND-NEW Doubao conversation
-           * (`conversationId: "(new)"`) instead of continuing the stopped
-           * one — measured 2026-12-03: after every stop, a fresh task with
-           * a new reply id, which is why Doubao looked like it "kept
-           * working" after the break. Keeping the entry lets the resume
-           * path reuse the same thread.
-           */
-          void breakStreamMessage(credentials, {
-            conversationId: suspended.conversationId,
-            replyMessageId: suspended.replyMessageId,
-          }).then((ok) => {
-            trace('shim', 'socket-close break result', { ok })
+            note: 'socket close ignored; orphan timer owns the break',
           })
         },
       })
