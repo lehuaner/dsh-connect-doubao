@@ -872,24 +872,24 @@ export function createRequestLifecycle(
   let gone = false
   const onClose = (): void => {
     /**
-     * A cancellation does NOT reliably surface as a `close` on the response:
-     * by the time the host stops a turn, this request has usually already
-     * completed (a task turn returns its tool_calls and ends), so
-     * `writableEnded` is true and an early return would hide every stop.
+     * `res.close` is NOT a reliable cancellation signal in a task loop.
      *
-     * The SOCKET closing is the signal that the caller is really gone, so it
-     * is checked as well. Logged because "no abort ever fired" is otherwise
-     * indistinguishable from "the host never cancelled".
+     * MEASURED 2026-12-03 13:58:33：DSH 的两个连续 task 请求复用了同一个 TCP
+     * socket。第一个请求正常 end 后 socket 被回收关闭，正在处理中的第二个请求
+     * 随即收到 `response close {writableEnded:false, destroyed:true}` —— 客户端
+     * 根本没有 abort（trace 里没有 "request aborted"），但旧代码把这个 close
+     * 当成 "client gone"，abort 了 upstream 并发 breakStreamMessage，把豆包
+     * 服务端任务中断。表现：豆包那边任务突然不做，DSH 重试又发一遍同样的话。
+     *
+     * 真正的客户端取消由 `res.req.on('aborted')` 捕获（下面），那是 DSH
+     * 主动 abort fetch 的明确信号。res.close/socket.close 只记诊断，不触发取消。
+     * 轮次之间（task park 后）的用户停止由 orphan timer 兜底。
      */
-    trace('lifecycle', 'response close', { writableEnded: res.writableEnded, destroyed: res.destroyed })
-    // `close` also fires after a normal end; only a close before the
-    // response finished means the caller left.
-    if (res.writableEnded) return
-    if (gone) return
-    gone = true
-    trace('lifecycle', 'client gone — aborting upstream')
-    if (onCancel !== undefined) onCancel()
-    abort.abort()
+    trace('lifecycle', 'response close', {
+      writableEnded: res.writableEnded,
+      destroyed: res.destroyed,
+      note: 'res.close is not a cancellation signal; req.aborted / orphan timer are',
+    })
   }
   res.on('close', onClose)
   /**
@@ -929,21 +929,15 @@ export function createRequestLifecycle(
    * it decides from the SUSPENDED TASK state whether this was a stop.
    */
   const onSocketClose = (): void => {
-    if (gone) return
-    gone = true
-    trace('lifecycle', 'socket closed', { writableEnded: res.writableEnded })
     /**
-     * 只有响应还没写完就 close 才是真的中止（首轮/中途停止）。
-     *
-     * task 正常轮次结束时会先写完 tool_calls 响应（writableEnded=true），
-     * 然后 socket 按 keep-alive 回收关闭 —— 这不是取消。旧实现对所有 socket
-     * close 都调 onCancel → breakStreamMessage，把服务端任务中断，表现为
-     * 长任务卡在"继续处理任务中"、下一条 msg/ack 永远 710010702。
-     *
-     * 轮次之间（响应已正常写完）的用户停止由 orphan timer 检测，不在这里。
+     * socket 是 keep-alive 共享的：一个请求 end 后回收 socket，会连带关闭同一
+     * socket 上其它还在处理的请求。所以 socket close 不能作为取消信号（见
+     * onClose 的实测注释）。只记诊断；取消由 req.aborted / orphan timer 负责。
      */
-    if (res.writableEnded) return
-    if (onCancel !== undefined) onCancel()
+    trace('lifecycle', 'socket closed', {
+      writableEnded: res.writableEnded,
+      note: 'shared socket close is not a cancellation signal',
+    })
   }
   res.socket?.on('close', onSocketClose)
 
