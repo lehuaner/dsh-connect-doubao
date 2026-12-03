@@ -2171,10 +2171,26 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       /**
        * A branch's first turn must NOT read the parent's stored thread: the
        * whole point is that this session now owns a different conversation.
+       *
+       * A FRESH USER TURN must not read ANY stored thread either. MEASURED
+       *（2026-12-03，长任务日志）：连续两次独立的 8 步任务（不同 prompt、
+       * 不同标记、不同 session_id），第二次却从"第 5 步"开始执行、并汇报
+       * 第一次的旧标记 —— 根因就是这里：`sessions.get(continuityKey) ??
+       * sessions.get(sessionKey)` 的第二个分支用 prompt 推导的 sessionKey
+       * 命中了上一次任务的 conversationId，把新任务续接到了旧会话。
+       *
+       * 规则：
+       *   - compaction / branch：不读旧 thread（原有逻辑）
+       *   - 新 user 回合（`isFreshUserTurn`）：不读旧 thread（本修复）
+       *   - 有 dshSessionId：只查 `sid:` key，不再用 sessionKey 兜底 ——
+       *     兜底会让不同 session 因相似 prompt 串到一起
+       *   - 其它（tool 结果续接）：按原逻辑读，保证一轮任务内 tool 循环不断
        */
-      const known = isCompactionCall || branch !== undefined
+      const known = isCompactionCall || branch !== undefined || isFreshUserTurn
         ? undefined
-        : (sessions.get(continuityKey) ?? sessions.get(sessionKey))
+        : (dshSessionId !== undefined
+          ? sessions.get(continuityKey)
+          : sessions.get(sessionKey))
       // Image turns run standalone under `imageGen`; reusing a prior text or task
       // conversationId carries old mode/refusal context and causes text replies.
       // The browser relay opens a fresh official conversation per turn, so it
