@@ -2200,7 +2200,26 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       // conversationId carries old mode/refusal context and causes text replies.
       // The browser relay opens a fresh official conversation per turn, so it
       // always needs the full transcript rather than a server-side delta.
-      const continuing = !isCompactionCall && !browserRelayEnabled() && !imageModel && isContinuation(parsed.messages, known)
+      /**
+       * `continuing` decides whether to send only the transcript DELTA to a
+       * known upstream thread instead of the full history.
+       *
+       * The relay exclusion existed because relay turns open a fresh official
+       * conversation each time and need the whole transcript. BUT a TASK turn
+       * never goes through the relay — it always uses the direct task path —
+       * so applying the relay exclusion to it is wrong: with relay enabled,
+       * `continuing` is forced false for every task leg, delta is always empty,
+       * and each leg re-sends the FULL growing transcript. MEASURED 2026-12-03
+       * (`[plan] continuing=false deltaLen=0 sending=3/5/7/…`): the model saw
+       * every earlier tool result repeated each round, lost track of the step
+       * count, and stopped early at 6/8 steps.
+       *
+       * Fix: task turns ignore the relay switch for this decision.
+       */
+      const continuing = !isCompactionCall
+        && (isTaskTurn || !browserRelayEnabled())
+        && !imageModel
+        && isContinuation(parsed.messages, known)
       /**
        * What to send.
        *
