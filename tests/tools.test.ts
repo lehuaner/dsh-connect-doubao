@@ -154,6 +154,31 @@ describe('parseToolCalls', () => {
     ])
     expect(new Set(out.calls.map((c) => c.id)).size).toBe(2)
   })
+
+  /**
+   * MEASURED（session-fd745dc2，2026-12-03 13:38）：chat/emulate 路径上模型给
+   * pwsh 附带 sandbox_permissions，宿主连报参数错误，模型把同一条命令重发 5 次。
+   * matchesDeclaredSchema 默认允许额外字段，所以必须在 parseToolCalls 里剔除。
+   */
+  it('drops hallucinated sandbox_permissions/justification in chat path too', () => {
+    const reply = '```doubao-tool\n' + JSON.stringify({
+      name: 'pwsh',
+      arguments: { command: 'Get-ChildItem', sandbox_permissions: 'use_default', justification: '' },
+    }) + '\n```'
+    const toolsWithSchema = [{
+      type: 'function',
+      function: {
+        name: 'pwsh',
+        parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] },
+      },
+    }]
+    const out = parseToolCalls(reply, toolsWithSchema)
+    expect(out.calls).toHaveLength(1)
+    const args = JSON.parse(out.calls[0]!.arguments)
+    expect(args).toEqual({ command: 'Get-ChildItem' })
+    expect(args).not.toHaveProperty('sandbox_permissions')
+    expect(out.rejectedCalls).toBe(false)
+  })
 })
 
 describe('taskWorkspaceOperationsToDshCalls', () => {

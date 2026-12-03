@@ -22,6 +22,19 @@
  * @module dsh-connect-doubao/tools
  */
 
+/**
+ * 模型臆造的 DSH 调用层字段，任何路径都不能透传给宿主。
+ *
+ * MEASURED（session-91ca5198 / fd745dc2，2026-12-03）：Claude-Code 系的 agent
+ * 给命令工具附带 `sandbox_permissions`，但值不在 DSH 枚举里（use_default），
+ * 或带 danger-full-access 却没有 justification。宿主连报两次参数错误，模型
+ * 于是把同一条命令重发 5 次。这些字段属于调用的**权限层**，不是工具的业务
+ * 参数；沙箱权限由 DSH 会话预设决定，绝不由模型转发。
+ *
+ * 只在工具 schema 明确声明该字段时才保留（合法业务参数的例外）。
+ */
+const HALLUCINATED_DSH_FIELDS = new Set(['sandbox_permissions', 'justification'])
+
 /** One inbound OpenAI tool definition, as pi-ai sends it. */
 export interface InboundTool {
   type?: string
@@ -204,7 +217,19 @@ function parseCallJsonList(
       rejected = true
       continue
     }
-    calls.push({ name: single.name, arguments: JSON.stringify(args) })
+    // Chat/emulate 路径也要丢掉模型臆造的 DSH 调用层字段。
+    // 与 task 路径（taskToolCallToDshCall）同源：session-91ca5198 实测
+    // sandbox_permissions:"use_default" / 缺 justification 时 DSH 报参数错误，
+    // 模型因此重复下发同一条命令 5 次（session-fd745dc2，2026-12-03 13:38）。
+    // matchesDeclaredSchema 默认允许额外字段，所以必须在这里显式剔除。
+    const chatDeclared = declared.function?.parameters as { properties?: unknown } | undefined
+    const chatProps = isJsonObject(chatDeclared?.properties) ? Object.keys(chatDeclared!.properties as Record<string, unknown>) : []
+    const cleanArgs: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(args)) {
+      if (HALLUCINATED_DSH_FIELDS.has(key) && !chatProps.includes(key)) continue
+      cleanArgs[key] = value
+    }
+    calls.push({ name: single.name, arguments: JSON.stringify(cleanArgs) })
   }
   return { calls, rejected }
 }
@@ -659,7 +684,6 @@ export function taskToolCallToDshCall(
    * 决定，不由模型决定。所以无条件丢弃，且优先于下面的 schema 过滤
    *（`declared.length === 0` 分支以前会把它们原样放行）。
    */
-  const HALLUCINATED_DSH_FIELDS = new Set(['sandbox_permissions', 'justification'])
   const declared = Object.keys(properties)
   const forwarded: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(args)) {
