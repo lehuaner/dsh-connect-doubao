@@ -31,7 +31,11 @@
  * 于是把同一条命令重发 5 次。这些字段属于调用的**权限层**，不是工具的业务
  * 参数；沙箱权限由 DSH 会话预设决定，绝不由模型转发。
  *
- * 只在工具 schema 明确声明该字段时才保留（合法业务参数的例外）。
+ * 必须**无条件**丢弃，不能因为"工具 schema 声明了就保留"：MEASURED
+ * session-6892fa31（2026-12-03 13:53），DSH 的 pwsh schema 本身就列了
+ * `sandbox_permissions`/`justification`，所以按 schema 保留的旧逻辑把它们
+ * 原样放行，模型再次连错 4 次、重发同一命令。这些字段被声明只是给宿主侧
+ * 提权用的，模型填的任何值都不该被信任 —— 不传时 DSH 用会话预设权限。
  */
 const HALLUCINATED_DSH_FIELDS = new Set(['sandbox_permissions', 'justification'])
 
@@ -221,12 +225,11 @@ function parseCallJsonList(
     // 与 task 路径（taskToolCallToDshCall）同源：session-91ca5198 实测
     // sandbox_permissions:"use_default" / 缺 justification 时 DSH 报参数错误，
     // 模型因此重复下发同一条命令 5 次（session-fd745dc2，2026-12-03 13:38）。
-    // matchesDeclaredSchema 默认允许额外字段，所以必须在这里显式剔除。
-    const chatDeclared = declared.function?.parameters as { properties?: unknown } | undefined
-    const chatProps = isJsonObject(chatDeclared?.properties) ? Object.keys(chatDeclared!.properties as Record<string, unknown>) : []
+    // 无条件丢弃：DSH 的 pwsh schema 本身就声明了这两个字段（供宿主提权），
+    // 但模型填的值几乎总是错的。见 HALLUCINATED_DSH_FIELDS 注释。
     const cleanArgs: Record<string, unknown> = {}
     for (const [key, value] of Object.entries(args)) {
-      if (HALLUCINATED_DSH_FIELDS.has(key) && !chatProps.includes(key)) continue
+      if (HALLUCINATED_DSH_FIELDS.has(key)) continue
       cleanArgs[key] = value
     }
     calls.push({ name: single.name, arguments: JSON.stringify(cleanArgs) })
@@ -687,9 +690,9 @@ export function taskToolCallToDshCall(
   const declared = Object.keys(properties)
   const forwarded: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(args)) {
-    // 只在工具 schema 没有声明该字段时才当作臆造字段丢弃。
-    // 若某个工具真的把 justification 放进 properties（合法业务参数），保留它。
-    if (HALLUCINATED_DSH_FIELDS.has(key) && !declared.includes(key)) continue
+    // 无条件丢弃：DSH 的 pwsh schema 声明了这些字段是给宿主提权用的，
+    // 模型填的值一律不可信。见 HALLUCINATED_DSH_FIELDS 注释。
+    if (HALLUCINATED_DSH_FIELDS.has(key)) continue
     if (declared.length === 0) { forwarded[key] = value; continue }
     if (declared.includes(key)) { forwarded[key] = value; continue }
     const candidates = rename[key] ?? []

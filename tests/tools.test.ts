@@ -322,16 +322,25 @@ describe('taskToolCallToDshCall — 任务派发的必需字段与形状容错',
     expect(args).toEqual({ command: 'echo hi' })
   })
 
-  it('keeps justification when a tool genuinely declares it as a business parameter', () => {
+  /**
+   * MEASURED session-6892fa31（2026-12-03 13:53）：DSH 的 pwsh schema 本身就
+   * 声明了 sandbox_permissions/justification，所以"schema 声明就保留"的旧逻辑
+   * 把模型臆造的值放行，连续 4 次参数错误 + 5 次重复命令。必须无条件丢弃。
+   */
+  it('drops the fields even when DSH itself declares them in the tool schema', () => {
     const withField = [{
       name: 'pwsh',
       parameters: {
         type: 'object',
-        properties: { command: { type: 'string' }, justification: { type: 'string' } },
+        properties: { command: { type: 'string' }, sandbox_permissions: { type: 'string' }, justification: { type: 'string' } },
       },
     }]
-    const r = taskToolCallToDshCall('Bash', { command: 'echo hi', justification: '读取配置' }, withField)
+    const r = taskToolCallToDshCall('Bash', {
+      command: 'echo hi', sandbox_permissions: 'danger-full-access', justification: '读取配置',
+    }, withField)
     const args = JSON.parse(r!.arguments) as Record<string, unknown>
-    expect(args.justification).toBe('读取配置')
+    expect(args).toEqual({ command: 'echo hi' })
+    expect(args).not.toHaveProperty('sandbox_permissions')
+    expect(args).not.toHaveProperty('justification')
   })
 })
