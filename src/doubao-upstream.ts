@@ -3824,7 +3824,9 @@ export async function runTaskTurn(
   trace('task', 'leg begin', { reattached: parked !== undefined, parkedTextLen: String((state.parkedText ?? '')).length, resume: state.resume === true })
   let response: Response | undefined
   let uniqueKey = state.uniqueKey
-  {
+  if (parked !== undefined) {
+    uniqueKey = state.uniqueKey
+  } else {
     if (state.resume === true) {
       ;(bodyObj.option as { unique_key: string }).unique_key = state.uniqueKey
       uniqueKey = state.uniqueKey
@@ -3835,26 +3837,6 @@ export async function runTaskTurn(
     if (state.conversationId !== undefined) {
       bodyObj.option.need_create_conversation = false
       bodyObj.client_meta.conversation_id = state.conversationId
-    }
-    /**
-     * RESUMPTION = A FRESH CONTINUATION COMPLETION.
-     *
-     * 抓包实证（343_POST 紧跟 120_POST）：真实客户端每提交一次工具结果，就用
-     * **同一个 unique_key** 再 POST 一次 `/chat/completion`：
-     * `need_create_conversation:false`、真实 `conversation_id`、去掉
-     * `conversation_init_ext`、`model_config.model_item_key=''`。这次 completion
-     * 告诉服务端"继续生成下一条"，并且它的 SSE 流必须保持打开 —— 否则下一条
-     * `msg/ack` 就答 `710010702`（message not created）。
-     *
-     * 旧实现把续接简化成"复用 parked reader、不再请求 completion"，于是每个
-     * 工具后的下一条 seq 都不存在，ack 只能退避空轮询（实测一天 4506 次）。
-     * 副本受控实验证实：续接 completion + 保持流打开 → 下一次 ack 第一次就
-     * `code:0`，零空轮询。
-     */
-    if (state.resume === true || parked !== undefined) {
-      delete (bodyObj.option as { conversation_init_ext?: unknown }).conversation_init_ext
-      const modelConfig = (bodyObj.option as { model_config?: { model_item_key?: string } }).model_config
-      if (modelConfig !== undefined) modelConfig.model_item_key = ''
     }
     /**
      * 「工作任务 / 工具调用」的请求同样要签 `a_bogus`。
@@ -3918,24 +3900,13 @@ export async function runTaskTurn(
    * fatal failed turns that were in fact progressing.
    */
   /**
-   * The reader to drain: THIS leg's continuation-completion stream.
+   * The reader to drain: the PARKED one when resuming, else this turn's body.
    *
-   * Every leg (including resume) now opens its own `/chat/completion`, and the
-   * server writes the next answer/tools into THAT stream. Reusing the parked
-   * reader looked right ("same open stream") but left the server with no active
-   * consumer — the next `msg/ack` then answered `710010702` until a backoff
-   * eventually let the message appear. Draining the fresh stream keeps the turn
-   * active and ack hits on the first try (see the 343_POST capture and the
-   * controlled experiment in doubao-fix-resume-exp).
-   *
-   * The accumulated TEXT still comes from the parked `streamState`; only the
-   * transport reader is new. Parked reader is cancelled below when replaced.
+   * Keeping the same reader is the whole point — the answer is appended to the
+   * stream that is already open, so a resumed leg must not start a new one.
    */
-  const reader = response?.body?.getReader() ?? parked
-  if (parked !== undefined && reader !== parked) {
-    try { await parked.cancel() } catch { /* already consumed */ }
-  }
-  trace('stream', 'reader', { fromParked: reader === parked, attached: reader !== undefined })
+  const reader = parked ?? response?.body?.getReader()
+  trace('stream', 'reader', { fromParked: parked !== undefined, attached: reader !== undefined })
   /**
    * ONE accumulator for the whole task, shared with every leg.
    *
