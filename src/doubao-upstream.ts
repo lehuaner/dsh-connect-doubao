@@ -2246,12 +2246,22 @@ function buildStructuredToolResult(params: {
   const toolCall = { id: params.toolCallId, name: params.toolName }
   const isBash = params.toolName.toLowerCase() === 'bash'
   if (isBash) {
-    // DSH 的 pwsh 工具结果文本形如 "...stdout..."（有时带 "exited with code N" 前缀）。
-    // 抓包里的 exit_code 是执行命令的退出码；取不到时用 0（isError=false 时成功）。
+    /**
+     * 抓包实证（478_POST）的精确形态：
+     *   content[0].text = "Command '<脚本>' exited with code 0. stdout: <纯输出>"
+     *   structured_result.data.bash_success_exited.stdout = "<纯输出>"
+     *     = content text 中 "exited with code N. stdout: " 之后的部分
+     * 所以 structured stdout 必须**切掉命令回显前缀**，不能把整个 text 塞进去。
+     * DSH 的 pwsh 结果也可能没有这个前缀（纯输出），此时整段就是 stdout。
+     */
+    const marker = /exited with code\s*(\d+)\.\s*stdout:\s*/i.exec(params.text)
+    const stdout = marker !== null
+      ? params.text.slice(marker.index + marker[0].length)
+      : params.text
     const exitMatch = /(?:exited with code|exit[_ ]?code[:=]?)\s*(\d+)/i.exec(params.text)
     const exitCode = params.isError ? 1 : (exitMatch?.[1] !== undefined ? Number(exitMatch[1]) : 0)
     return {
-      data: { bash_success_exited: { exit_code: exitCode, stdout: params.text } },
+      data: { bash_success_exited: { exit_code: exitCode, stdout } },
       is_success: !params.isError,
       scene: params.isError ? 'bash.error.exited' : 'bash.success.exited',
       tool_call: toolCall,
