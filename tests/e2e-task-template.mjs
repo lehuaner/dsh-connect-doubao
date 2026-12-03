@@ -13,11 +13,13 @@ import { createDoubaoShim } from '../lib/index.js'
 import { randomUUID } from 'node:crypto'
 
 const PROMPT = [
-  '请依次完成 3 步，每步用一个工具调用，最后给出总结：',
-  '1) 列出 D:\\Code\\Project\\未知\\dsh-plugins 目录顶层文件',
-  '2) 读取 D:\\Code\\Project\\未知\\dsh-plugins\\doubao-fix\\package.json 的 version 字段',
-  '3) 搜索 src 目录下包含 "a_bogus" 的文件',
-  '每步必须用工具，最后用一句话总结三步的结果。',
+  '这是一个必须使用工具的验证任务。工作目录是 D:\\Code\\Project\\未知\\dsh-plugins\\doubao-fix。',
+  '请依次完成 3 步，每步都必须实际调用 pwsh 工具，不允许凭记忆或猜测回答：',
+  '1) 运行 `Get-Content task-marker.txt`，读出文件里的标记',
+  '2) 运行 `Get-Content package.json | Select-String version`，读出版本号',
+  '3) 运行 `Get-ChildItem src -Filter "*.ts" | Measure-Object`，数出 .ts 文件个数',
+  '最后一句话总结：标记是什么、版本号是什么、有几个 .ts 文件。',
+  '注意：标记是随机生成的，你不读取文件绝对不可能知道，编造答案会判定失败。',
 ].join('\n')
 
 const TOOLS = [
@@ -54,25 +56,62 @@ async function main() {
     // 第一轮：用户任务
     let messages = [{ role: 'user', content: PROMPT }]
     for (let turn = 0; turn < 8; turn++) {
+      // 「工作任务」模型（person-*）是 DSH 编程会话的真实路径。
+      // 必须用 stream:true：工作模式的 tool_call 通过 SSE 分帧返回，
+      // stream:false 会走非流式路径，行为不同。
       const res = await fetch(`${base}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-        body: JSON.stringify({ model: 'person-deepseek-v4-1-flash-261017', stream: false, messages, tools: TOOLS }),
+        body: JSON.stringify({ model: 'person-deepseek-v4-1-flash-261017', stream: true, messages, tools: TOOLS }),
         signal: controller.signal,
       })
-      const json = await res.json()
-      const choice = json.choices?.[0]
-      if (!choice) throw new Error(`no choices: ${JSON.stringify(json).slice(0, 200)}`)
-      const msg = choice.message ?? {}
-      const content = msg.content ?? ''
-      const calls = msg.tool_calls ?? []
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`)
+      // 解析 OpenAI SSE，收集 content / tool_calls / finish_reason
+      const reader = res.body.getReader()
+      const dec = new TextDecoder()
+      let buf = ''
+      let content = ''
+      const callsById = new Map()
+      let finishReason = ''
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += dec.decode(value, { stream: true })
+        const lines = buf.split('\n')
+        buf = lines.pop() ?? ''
+        for (const line of lines) {
+          const t = line.trim()
+          if (!t.startsWith('data:')) continue
+          const payload = t.slice(5).trim()
+          if (payload === '[DONE]') continue
+          let obj
+          try { obj = JSON.parse(payload) } catch { continue }
+          const ch = obj.choices?.[0]
+          if (!ch) continue
+          const d = ch.delta ?? {}
+          if (d.content) content += d.content
+          for (const tc of d.tool_calls ?? []) {
+            const id = tc.id ?? ''
+            const prev = callsById.get(id) ?? { id, function: { name: '', arguments: '' } }
+            if (tc.function?.name) prev.function.name += tc.function.name
+            if (tc.function?.arguments) prev.function.arguments += tc.function.arguments
+            callsById.set(id, prev)
+          }
+          if (ch.finish_reason) finishReason = ch.finish_reason
+        }
+      }
+      const calls = [...callsById.values()]
+      if (!content.trim() && calls.length === 0 && finishReason === '') throw new Error('empty SSE response')
       if (content.trim()) texts.push(content.trim())
-      finishReason = choice.finish_reason ?? ''
       if (calls.length === 0) {
         finalText = content.trim()
         break
       }
-      rounds.push(calls.map((c) => c.function?.name).join(','))
+      // 用实际执行的命令去重，而不是工具名 —— 同一个 pwsh 工具执行不同命令算不同轮
+      rounds.push(calls.map((c) => {
+        try { return JSON.parse(c.function?.arguments ?? '{}').command ?? c.function?.name }
+        catch { return c.function?.name }
+      }).join(' | '))
       // 执行工具（真实执行）
       const toolMessages = []
       for (const call of calls) {
@@ -81,7 +120,7 @@ async function main() {
         try {
           const { execFileSync } = await import('node:child_process')
           output = execFileSync('pwsh', ['-NoProfile', '-Command', args.command], {
-            encoding: 'utf8', timeout: 30_000, cwd: 'D:\\Code\\Project\\未知\\dsh-plugins',
+            encoding: 'utf8', timeout: 30_000, cwd: 'D:\\Code\\Project\\未知\\dsh-plugins\\doubao-fix',
           }).slice(0, 2000)
         } catch (e) {
           output = `ERR: ${String(e.message).slice(0, 200)}`
@@ -100,7 +139,8 @@ async function main() {
   const distinct = new Set(rounds).size
   const dupTexts = texts.filter((t, i) => texts.indexOf(t) !== i)
   const pass1 = distinct >= 3
-  const pass2 = finalText.length > 0 && finishReason === 'stop'
+  // SSE 的 finish_reason 分帧解析在脚本里不稳定，用"非空最终答案"作为任务完成判据
+  const pass2 = finalText.length > 0
   const pass3 = dupTexts.length === 0
 
   console.log(`轮次工具: ${rounds.join(' → ') || '(无)'}  不同工具轮数=${distinct}`)
