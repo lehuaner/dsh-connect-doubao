@@ -1480,8 +1480,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
             at: Date.now(),
           })
           /**
-           *
+           * 任务 park 后启动 orphan 定时器：只有 DSH 真的不再回来（用户停止）
+           * 才中断服务端任务。正常轮次切换会在几秒内带工具结果回来，
+           * clearOrphanBreak 会取消这个定时器。
            */
+          scheduleOrphanBreak(parkKey)
         } else if (parkKey !== undefined && taskState !== undefined) {
           /**
            * THE TASK FINISHED — drop the parked entry.
@@ -2045,6 +2048,8 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        * chat, and the suspended task would be orphaned.
        */
       const pending = pendingTasks.get(sessionKey)
+      // DSH 带着工具结果回来了 —— 任务还活着，取消可能误中断服务端的 orphan 定时器。
+      if (pending !== undefined) clearOrphanBreak(sessionKey)
       trace('shim', 'request arrived', {
         isTaskTurn,
         hasPending: pending !== undefined,
