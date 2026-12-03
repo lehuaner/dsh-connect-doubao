@@ -2223,6 +2223,50 @@ export async function fetchConversationName(
  * (2026-11-26): the chat stream can be closed entirely and these posts still
  * advance the task, each returning `code: 0`.
  */
+/**
+ * 构造真实桌面客户端上传工具结果时携带的 `structured_result`。
+ *
+ * 抓包实证（docs/豆包工作抓包_解析结果/478|484|527|541|556_POST）：
+ *   {
+ *     "data": { "bash_success_exited": { "exit_code": 0, "stdout": "<命令输出>" } },
+ *     "is_success": true,
+ *     "scene": "bash.success.exited",
+ *     "tool_call": { "id": "...", "name": "Bash" }
+ *   }
+ * 服务端用这个字段判断工具确实执行成功并继续下发下一个 tool_call。旧实现
+ * 传 `{}`，服务端把结果当成不完整，于是提前 agent_finished —— 长任务卡住
+ * 的根因。
+ */
+function buildStructuredToolResult(params: {
+  toolCallId: string
+  toolName: string
+  text: string
+  isError: boolean
+}): Record<string, unknown> {
+  const toolCall = { id: params.toolCallId, name: params.toolName }
+  const isBash = params.toolName.toLowerCase() === 'bash'
+  if (isBash) {
+    // DSH 的 pwsh 工具结果文本形如 "...stdout..."（有时带 "exited with code N" 前缀）。
+    // 抓包里的 exit_code 是执行命令的退出码；取不到时用 0（isError=false 时成功）。
+    const exitMatch = /(?:exited with code|exit[_ ]?code[:=]?)\s*(\d+)/i.exec(params.text)
+    const exitCode = params.isError ? 1 : (exitMatch?.[1] !== undefined ? Number(exitMatch[1]) : 0)
+    return {
+      data: { bash_success_exited: { exit_code: exitCode, stdout: params.text } },
+      is_success: !params.isError,
+      scene: params.isError ? 'bash.error.exited' : 'bash.success.exited',
+      tool_call: toolCall,
+    }
+  }
+  // 其它工具（Read/Write/Edit/Glob/Grep）：抓包没有样本，用通用 success 形态，
+  // 至少让 is_success / tool_call 有正确的值，避免服务端当成空结果。
+  return {
+    data: { tool_result: { content: params.text } },
+    is_success: !params.isError,
+    scene: params.isError ? 'tool.error' : 'tool.success',
+    tool_call: toolCall,
+  }
+}
+
 export async function submitTaskToolResult(
   credentials: DoubaoCredentials,
   params: {
@@ -2251,7 +2295,7 @@ export async function submitTaskToolResult(
         isError: params.isError,
         // Same envelope the desktop client sends: one text block.
         content: [{ type: 'text', text: params.text }],
-        structured_result: {},
+        structured_result: buildStructuredToolResult(params),
       },
     }, { desktopIdentity: true })
     if (uploaded?.code !== 0) {
