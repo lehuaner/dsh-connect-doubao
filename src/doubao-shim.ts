@@ -981,6 +981,21 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
    * not be forwarded upstream at all.
    */
   const liveReplies = new Map<string, { conversationId: string; replyMessageId: string }>()
+  /**
+   * 每个 session 最近一次请求到达的时间。
+   *
+   * socket close 不等于"用户停止"：一个正常结束的 task leg（返回 tool_calls、
+   * writableEnded=true）之后 socket 也会按 keep-alive 回收关闭，紧接着 DSH
+   * 执行工具并发来下一次请求。旧实现把这种正常 close 也当成取消，向豆包发了
+   * `breakStreamMessage`，把服务端任务中断 —— trace 铁证：每次 socket close
+   * 都有 `breaking server reply ... break result {ok:true}`，表现就是长任务
+   * 跑几步后卡在"继续处理任务中"。
+   *
+   * 用"close 后短时间内有没有新请求"来区分：有新请求 = 正常轮次切换，不中断；
+   * 没有新请求 = 用户真的停止，才中断服务端。
+   */
+  const lastRequestAt = new Map<string, number>()
+  const SOCKET_CLOSE_GRACE_MS = 1500
 
   /**
    * Interrupt the server when a suspended task is abandoned.
@@ -2046,6 +2061,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        * chat, and the suspended task would be orphaned.
        */
       const pending = pendingTasks.get(sessionKey)
+      if (sessionKey !== undefined) lastRequestAt.set(sessionKey, Date.now())
       trace('shim', 'request arrived', {
         isTaskTurn,
         hasPending: pending !== undefined,
@@ -2384,6 +2400,32 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           const suspended = pendingTasks.get(sessionKey) ?? liveReplies.get(key)
           if (suspended === undefined) return
           if (suspended.replyMessageId === '' || suspended.conversationId === '') return
+          /**
+           * 正常结束的 task leg（writableEnded=true）之后 socket close 是常规
+           * keep-alive 回收，几秒内 DSH 执行完工具就会发来下一次请求。延迟一个
+           * 宽限期再判断：期间有新请求说明任务在继续，绝不中断服务端。
+           */
+          if (res.writableEnded && sessionKey !== undefined) {
+            const atClose = Date.now()
+            setTimeout(() => {
+              const last = lastRequestAt.get(sessionKey) ?? 0
+              if (last > atClose) {
+                trace('shim', 'socket close was a normal leg switch — no break', {
+                  conv: suspended.conversationId.slice(0, 10),
+                })
+                return
+              }
+              trace('shim', 'cancel on socket close — breaking server reply', {
+                conv: suspended.conversationId.slice(0, 10),
+                reply: suspended.replyMessageId.slice(0, 12),
+              })
+              void breakStreamMessage(credentials, {
+                conversationId: suspended.conversationId,
+                replyMessageId: suspended.replyMessageId,
+              }).then((ok) => { trace('shim', 'socket-close break result', { ok }) })
+            }, SOCKET_CLOSE_GRACE_MS).unref?.()
+            return
+          }
           trace('shim', 'cancel on socket close — breaking server reply', {
             conv: suspended.conversationId.slice(0, 10),
             reply: suspended.replyMessageId.slice(0, 12),
