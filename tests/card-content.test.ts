@@ -80,16 +80,17 @@ beforeEach(() => {
 })
 
 describe('DoubaoQuotaCard produces visible content', () => {
-  it('renders the card title and the check-in section', () => {
+  it('renders the card title and the account section', () => {
     const t = translator(zh)
     stateCursor = 0
     const tree = DoubaoQuotaCard({ t: (k, v) => t(k as never, v) })
     const texts = collectText(tree)
     const joined = texts.join(' ')
     expect(joined.length).toBeGreaterThan(20)
-    // The card chrome and the newly added section must both be present.
+    // The card chrome must be present. Check-in is no longer its own section:
+    // it renders inline in each account row, so its labels appear only when the
+    // accounts list has loaded.
     expect(joined).toContain(zh['card.title'])
-    expect(joined).toContain(zh['checkin.title'])
-    expect(joined).toContain(zh['checkin.auto'])
+    expect(joined).toContain(zh['accounts.title'])
   })
 })

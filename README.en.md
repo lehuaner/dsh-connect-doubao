@@ -7,9 +7,11 @@
 > There is exactly one way in: **one browser QR sign-in**. Windows x64 only — the
 > session is sealed locally with Windows DPAPI.
 
-[![npm version](https://img.shields.io/npm/v/dsh-connect-doubao.svg)](https://www.npmjs.com/package/dsh-connect-doubao)
-[![license](https://img.shields.io/npm/l/dsh-connect-doubao.svg)](./LICENSE)
+[![npm version](https://img.shields.io/npm/v/@lehuan/dsh-connect-doubao.svg)](https://www.npmjs.com/package/@lehuan/dsh-connect-doubao)
+[![license](https://img.shields.io/npm/l/@lehuan/dsh-connect-doubao.svg)](./LICENSE)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
+
+> **Fork notice**: this repository is a derivative of [Wahwayhale/dsh-connect-doubao](https://github.com/Wahwayhale/dsh-connect-doubao), maintained and published by **lehuan**. The original project and its copyright belong to Wahwayhale (MIT).
 
 ![Doubao card: quota panel and model checklist](docs/assets/dsh-connect-doubao-quota-card.png)
 

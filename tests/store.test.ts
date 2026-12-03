@@ -16,6 +16,7 @@ import {
   withStoredSettings,
   writeStoredSetting,
 } from '../src/doubao-store.ts'
+import { titlePrefixOf } from '../src/doubao-config.ts'
 
 let dir: string
 let file: string
@@ -98,7 +99,7 @@ describe('writeStoredSetting', () => {
 describe('withStoredSettings', () => {
   it('falls back to the Loader config when no file exists', () => {
     const merged = withStoredSettings({ enabledModelIds: ['0'], toolEmulation: true }, file)
-    expect(merged).toEqual({ enabledModelIds: ['0'], toolEmulation: true, profileDir: '', contextLimits: {} })
+    expect(merged).toEqual({ enabledModelIds: ['0'], toolEmulation: true, profileDir: '', contextLimits: {}, titlePrefixEnabled: false, titlePrefix: '' })
   })
 
   it('lets the file win over the Loader config', () => {
@@ -144,6 +145,8 @@ describe('withStoredSettings', () => {
       toolEmulation: true,
       profileDir: '',
       contextLimits: {},
+      titlePrefixEnabled: false,
+      titlePrefix: '',
     })
   })
 })
@@ -151,5 +154,25 @@ describe('withStoredSettings', () => {
 describe('settingsFilePath', () => {
   it('lives next to the credential cache under ~/.dsh', () => {
     expect(settingsFilePath()).toMatch(/[\\/]\.dsh[\\/]dsh-connect-doubao\.settings\.json$/)
+  })
+})
+
+describe('session title prefix', () => {
+  it('defaults to disabled', () => {
+    expect(titlePrefixOf({})).toEqual({ enabled: false, prefix: '' })
+    expect(titlePrefixOf({ titlePrefixEnabled: false, titlePrefix: '[豆包]' })).toEqual({ enabled: false, prefix: '[豆包]' })
+  })
+
+  it('persists switch and prefix through the plugin settings file', () => {
+    writeStoredSetting('titlePrefixEnabled', true, file)
+    writeStoredSetting('titlePrefix', '[豆包] ', file)
+    expect(readStoredSettings(file).titlePrefixEnabled).toBe(true)
+    expect(readStoredSettings(file).titlePrefix).toBe('[豆包] ')
+    expect(titlePrefixOf(withStoredSettings({}, file))).toEqual({ enabled: true, prefix: '[豆包] ' })
+  })
+
+  it('rejects wrong types', () => {
+    expect(() => writeStoredSetting('titlePrefixEnabled', 'yes', file)).toThrow('invalid value')
+    expect(() => writeStoredSetting('titlePrefix', 42, file)).toThrow('invalid value')
   })
 })

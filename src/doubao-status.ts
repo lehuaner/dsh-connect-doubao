@@ -34,7 +34,8 @@ import {
 import { browserLogin } from './doubao-auth-browser.ts'
 import { doubaoCatalogEntries, type DoubaoModelInfo } from './doubao-catalog.ts'
 import { invalidateDiscovery } from './doubao-discovery.ts'
-import { isCheckedInToday, readCheckinState, runDoubaoCheckin } from './doubao-checkin.ts'
+import { isCheckedInToday, readCheckinState, recordFor, runDoubaoCheckin } from './doubao-checkin.ts'
+import type { DoubaoCredentials } from './doubao-auth.ts'
 import { invalidateRenewals } from './doubao-upstream.ts'
 import type { DoubaoCatalogEntry } from './doubao-catalog.ts'
 import type { DoubaoStatsView } from './doubao-stats.ts'
@@ -314,7 +315,7 @@ export interface SettingsLike {
  * with the client-cookie path, and a field with no writer only invites a
  * half-applied change: it would land on disk but reach nothing until a restart.
  */
-const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation', 'contextLimits', 'taskDesktopUa'])
+const WRITABLE_FIELDS = new Set(['enabledModelIds', 'toolEmulation', 'contextLimits', 'taskDesktopUa', 'titlePrefixEnabled', 'titlePrefix'])
 
 /** Read and parse a JSON request body, bounded. */
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
@@ -405,7 +406,9 @@ export function registerDoubaoSaveRoute(
               && !Array.isArray(value)
               && Object.entries(value as Record<string, unknown>).every(([key, tokens]) =>
                 key !== '' && typeof tokens === 'number' && Number.isFinite(tokens) && tokens >= 1000)
-            : typeof value === 'boolean'
+            : field === 'titlePrefix'
+              ? typeof value === 'string'
+              : typeof value === 'boolean'
         if (!valid) {
           json(res, 400, { error: `invalid value for ${field}` })
           return
@@ -458,18 +461,24 @@ export function registerDoubaoQuotaRoute(
 }
 
 /** The check-in payload `GET/POST {DOUBAO_CHECKIN_PATH}` returns. */
-export interface DoubaoCheckinView {
-  ok: boolean
-  /** True when today is claimed (freshly or previously). */
+/** One account's check-in view, as the card renders it inline. */
+export interface DoubaoCheckinAccountView {
+  /** The account this record belongs to; '' for the legacy/unknown slot. */
+  accountId: string
   checkedIn: boolean
-  /** The recorded date, `YYYY-MM-DD`, or an empty string. */
   date: string
   continuousDays: number
   rewardAmount: number
   rewardType: string
-  /** Epoch ms of the recorded attempt, or 0. */
   at: number
-  /** True when this read came from the persisted record (no network call). */
+}
+
+/** The check-in payload `GET/POST {DOUBAO_CHECKIN_PATH}` returns. */
+export interface DoubaoCheckinView {
+  ok: boolean
+  /** Per-account records, in the order the accounts are listed. */
+  accounts: DoubaoCheckinAccountView[]
+  /** True when this read came from the persisted records (no network call). */
   fromCache: boolean
   /** Failure text, or null. */
   error: string | null
@@ -478,16 +487,41 @@ export interface DoubaoCheckinView {
 /**
  * Register the check-in route.
  *
- * `GET` reports the persisted state only (zero network). `POST` performs a
- * check-in, and is a no-op when today is already recorded — the route never
- * touches an account that already signed today.
+ * `GET` reports the persisted per-account records only (zero network).
+ * `POST` checks in ONE account named by `accountId`, and is a no-op when that
+ * account already signed today — the route never touches an account that
+ * already signed.
  */
 export function registerDoubaoCheckinRoute(
   ctx: { webServer: WebServerLike },
   deps: {
-    resolveCredentials?: () => { ok: boolean; reason?: string } & Record<string, unknown>
+    /** Load credentials for one saved account (falls back to the active one). */
+    resolveAccountCredentials?: (accountId: string) => DoubaoCredentials
+    /** Ids of the accounts to report on, in display order. */
+    listAccountIds?: () => string[]
   } = {},
 ): () => void {
+  /** Build the per-account view from the persisted state. */
+  const viewOf = (): DoubaoCheckinAccountView[] => {
+    const state = readCheckinState()
+    const ids = deps.listAccountIds?.() ?? []
+    // Always include the legacy '' slot when it holds a record, plus every
+    // account id the host reports.
+    const keys = [...new Set([...ids, ...Object.keys(state.accounts)])]
+    return keys.map((accountId) => {
+      const record = recordFor(state, accountId)
+      return {
+        accountId,
+        checkedIn: isCheckedInToday(record),
+        date: record.lastCheckinDate,
+        continuousDays: record.last?.continuousDays ?? 0,
+        rewardAmount: record.last?.rewardAmount ?? 0,
+        rewardType: record.last?.rewardType ?? '',
+        at: record.last?.at ?? 0,
+      }
+    })
+  }
+
   return ctx.webServer.register({
     kind: 'exact',
     path: DOUBAO_CHECKIN_PATH,
@@ -513,42 +547,31 @@ export function registerDoubaoCheckinRoute(
         return
       }
       if (!guard(req, res, { write: req.method === 'POST' })) return
-      const state = readCheckinState()
+
       if (req.method === 'GET') {
-        const view: DoubaoCheckinView = {
-          ok: true,
-          checkedIn: isCheckedInToday(state),
-          date: state.lastCheckinDate,
-          continuousDays: state.last?.continuousDays ?? 0,
-          rewardAmount: state.last?.rewardAmount ?? 0,
-          rewardType: state.last?.rewardType ?? '',
-          at: state.last?.at ?? 0,
-          fromCache: true,
-          error: null,
-        }
-        json(res, 200, view)
+        json(res, 200, { ok: true, accounts: viewOf(), fromCache: true, error: null } satisfies DoubaoCheckinView)
         return
       }
+
       try {
-        const credentials = loadDoubaoCredentials()
-        if (!credentials.ok) {
+        const body = await readJsonBody(req) as { accountId?: unknown } | undefined
+        const accountId = typeof body?.accountId === 'string' ? body.accountId : ''
+        const credentials = deps.resolveAccountCredentials !== undefined
+          ? deps.resolveAccountCredentials(accountId)
+          : loadDoubaoCredentials()
+        if (credentials.ok !== true) {
           json(res, 200, {
-            ok: false, checkedIn: false, date: state.lastCheckinDate,
-            continuousDays: 0, rewardAmount: 0, rewardType: '', at: 0,
-            fromCache: false, error: credentials.reason ?? 'not signed in',
+            ok: false,
+            accounts: viewOf(),
+            fromCache: false,
+            error: credentials.reason ?? 'not signed in',
           } satisfies DoubaoCheckinView)
           return
         }
-        const outcome = await runDoubaoCheckin(credentials)
-        const after = readCheckinState()
+        const outcome = await runDoubaoCheckin(credentials, { accountId })
         json(res, 200, {
           ok: outcome.error === null,
-          checkedIn: outcome.result?.checkedIn === true || isCheckedInToday(after),
-          date: after.lastCheckinDate,
-          continuousDays: outcome.result?.continuousDays ?? after.last?.continuousDays ?? 0,
-          rewardAmount: outcome.result?.rewardAmount ?? after.last?.rewardAmount ?? 0,
-          rewardType: outcome.result?.rewardType ?? after.last?.rewardType ?? '',
-          at: outcome.result?.at ?? after.last?.at ?? 0,
+          accounts: viewOf(),
           fromCache: outcome.skipped,
           error: outcome.error,
         } satisfies DoubaoCheckinView)

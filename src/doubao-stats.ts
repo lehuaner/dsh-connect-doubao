@@ -44,6 +44,18 @@ export interface DoubaoSessionStatsEntryView {
   lastActiveAt: number
 }
 
+/** Per-DSH-session speed view backing the composer dock pill. */
+export interface DoubaoSessionTpsView {
+  /** DSH session id from the `session_id` request header. */
+  sessionId: string
+  /** Aggregate decode throughput for this session, tokens/s. */
+  tps: number | null
+  /** Throughput of the most recent turn in this session, tokens/s. */
+  lastTps: number | null
+  turns: number
+  lastActiveAt: number
+}
+
 export interface DoubaoLastTurnStatsView {
   at: number
   model: string
@@ -89,12 +101,16 @@ export interface DoubaoStatsView {
   }
   byModel: DoubaoModelStatsView[]
   sessions: DoubaoSessionStatsEntryView[]
+  /** Real DSH session id → speed, for the composer dock pill. */
+  bySessionId: DoubaoSessionTpsView[]
   lastTurn: DoubaoLastTurnStatsView | null
 }
 
 export interface RecordSuccessInput {
   model: string
   sessionKey?: string
+  /** Real DSH session id, when the request carried `session_id`. */
+  dshSessionId?: string
   stream: boolean
   continuation: boolean
   usage: UsageBreakdown
@@ -144,6 +160,7 @@ export class DoubaoStatsTracker {
   private lastTurn: DoubaoLastTurnStatsView | null = null
   private readonly byModel = new Map<string, DoubaoModelStatsView>()
   private readonly sessions = new Map<string, DoubaoSessionStatsEntryView>()
+  private readonly sessionsById = new Map<string, { turns: number; decodeMs: number; decodeTokens: number; lastTps: number | null; lastActiveAt: number }>()
 
   constructor(
     private readonly maxSessions: number = DOUBAO_STATS_MAX_SESSIONS,
@@ -212,6 +229,23 @@ export class DoubaoStatsTracker {
     modelEntry.totalTokens += input.usage.totalTokens
 
     const tps = computeTps(input.usage.completionTokens, decodeMs)
+    if (input.dshSessionId !== undefined && input.dshSessionId !== '') {
+      const existing = this.sessionsById.get(input.dshSessionId)
+      const nextDecodeMs = (existing?.decodeMs ?? 0) + (decodeMs > 0 && input.usage.completionTokens > 0 ? decodeMs : 0)
+      const nextDecodeTokens = (existing?.decodeTokens ?? 0) + (decodeMs > 0 && input.usage.completionTokens > 0 ? input.usage.completionTokens : 0)
+      this.sessionsById.set(input.dshSessionId, {
+        turns: (existing?.turns ?? 0) + 1,
+        decodeMs: nextDecodeMs,
+        decodeTokens: nextDecodeTokens,
+        lastTps: tps,
+        lastActiveAt: now,
+      })
+      while (this.sessionsById.size > this.maxSessions) {
+        const oldest = this.sessionsById.keys().next().value
+        if (oldest === undefined) break
+        this.sessionsById.delete(oldest)
+      }
+    }
     if (input.sessionKey !== undefined && input.sessionKey !== '') {
       const existing = this.sessions.get(input.sessionKey)
       // Re-insert so the map stays ordered least-recently-active first.
@@ -309,6 +343,7 @@ export class DoubaoStatsTracker {
     this.lastTurn = null
     this.byModel.clear()
     this.sessions.clear()
+    this.sessionsById.clear()
   }
 
   snapshot(activeConversations = 0): DoubaoStatsView {
@@ -340,6 +375,13 @@ export class DoubaoStatsTracker {
       },
       byModel: [...this.byModel.values()],
       sessions: [...this.sessions.values()].reverse(),
+      bySessionId: [...this.sessionsById.entries()].map(([sessionId, entry]) => ({
+        sessionId,
+        tps: computeTps(entry.decodeTokens, entry.decodeMs),
+        lastTps: entry.lastTps,
+        turns: entry.turns,
+        lastActiveAt: entry.lastActiveAt,
+      })),
       lastTurn: this.lastTurn,
     }
   }

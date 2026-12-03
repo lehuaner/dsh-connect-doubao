@@ -114,7 +114,7 @@ export const DOUBAO_CARD_CSS = `
 .dbq-level { font-size: 11px; color: #8fa6bd; border: 1px solid #2f3641; border-radius: 6px;
   padding: 0 5px; }
 .dbq-level-unverified { color: #7b8a99; border-style: dotted; }
-/* The per-model context-window input. Sits beside the model name and   levels on its own line inside the row. */.dbq-context { display: inline-flex; align-items: center; gap: 6px; margin-top: 2px; }.dbq-context input[type=number] { width: 86px; padding: 1px 6px; font-size: 11px;  color: #d7dde5; background: #14181e; border: 1px solid #2f3641; border-radius: 6px;  font-variant-numeric: tabular-nums; accent-color: #4a9eff; }.dbq-context input[type=number]:disabled { opacity: 0.5; cursor: not-allowed; }.dbq-context-label { font-size: 11px; color: #8fa6bd; white-space: nowrap; }.dbq-model-desc { color: #9aa0a6; font-size: 11px; }
+/* The per-model context-window input. Sits beside the model name and   levels on its own line inside the row. */.dbq-context { display: inline-flex; align-items: center; gap: 6px; margin-top: 2px; }.dbq-context input[type=number] { width: 86px; padding: 1px 6px; font-size: 11px;  color: #d7dde5; background: #14181e; border: 1px solid #2f3641; border-radius: 6px;  font-variant-numeric: tabular-nums; accent-color: #4a9eff; }.dbq-context input[type=number]:disabled { opacity: 0.5; cursor: not-allowed; }.dbq-context-label { font-size: 11px; color: #8fa6bd; white-space: nowrap; }.dbq-prefix-input { flex: 1; min-width: 0; padding: 3px 8px; font-size: 12px;  color: #d7dde5; background: #14181e; border: 1px solid #2f3641; border-radius: 6px; }.dbq-prefix-input:disabled { opacity: 0.5; cursor: not-allowed; }.dbq-model-desc { color: #9aa0a6; font-size: 11px; }
 .dbq-saved { color: #7fd18a; font-size: 12px; }
 .dbq-error { color: #ff9d99; font-size: 12px; }
 
@@ -130,6 +130,8 @@ export const DOUBAO_CARD_CSS = `
 .dbq-account-active-tag { flex: none; font-size: 10px; color: #9fc5ff;
   background: #1d3352; border-radius: 999px; padding: 0 6px; }
 .dbq-account-saved { color: #8b929b; font-size: 11px; }
+.dbq-account-checkin { font-size: 11px; color: #8fa6bd; }
+.dbq-account-checkin-done { color: #7fd18a; }
 .dbq-account-confirm { color: #ffcf7a; font-size: 11px; line-height: 1.4; }
 .dbq-account-input { width: 150px; max-width: 100%; padding: 2px 7px; font-size: 12px;
   color: #e8eaed; background: #14181e; border: 1px solid #3b82f6; border-radius: 6px;
@@ -381,4 +383,68 @@ export const DOUBAO_CARD_CSS = `
   font-size: 11px;
   flex: none;
 }
+
+/*
+ * Composer stats: only when a Doubao model is the last used one do we swap the
+ * host activity pill for Doubao's own tps. The marker class is added to the
+ * composer dock by DoubaoTpsPill only in that case, so every other provider
+ * keeps the untouched host pill (with its counts and stats dialog).
+ */
+/* Hide ONLY the host activity pill; our replacement carries data-doubao-tps
+   and must stay visible. */
+[data-composer-dock].dbq-doubao-dock [data-composer-stat="activity"]:not([data-doubao-tps]) {
+  display: none;
+}
+/*
+ * Our replacement pill: full host-equal styling in CSS (NOT inline) so the
+ * :hover rule below can override it. Inline styles beat stylesheet rules,
+ * which is why an earlier inline-styled version never showed hover feedback.
+ */
+[data-doubao-tps="1"] {
+  display: inline-flex; min-width: 0;
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+}
+[data-doubao-tps="1"] button {
+  display: inline-flex; align-items: center; gap: 6px;
+  box-sizing: border-box; max-width: 100%; padding: 1px 8px;
+  border: none; border-radius: var(--dsw-radius-sm, 8px);
+  background: transparent; color: var(--dsw-alias-label-tertiary, #adb2b8);
+  font: inherit; font-variant-numeric: tabular-nums; line-height: inherit;
+  white-space: nowrap; cursor: pointer;
+}
+[data-doubao-tps="1"] button svg { width: 14px; height: 14px; flex: none; }
+[data-doubao-tps="1"] .dbq-stat-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+[data-doubao-tps="1"] .dbq-stat-sep { margin: 0 6px; }
+/* Host pill hover/expanded feedback. */
+[data-doubao-tps="1"] button:hover,
+[data-doubao-tps="1"] button[aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,.16));
+  color: var(--dsw-alias-label-secondary, #d0d4d9);
+}
+/* Mirrors the host stat-dialog surface so the Doubao stats pill's dialog reads
+   exactly like the official one it temporarily replaces. */
+.dbq-stat-panel {
+  position: fixed; z-index: 1100; box-sizing: border-box;
+  width: max-content; min-width: min(300px, calc(100vw - 24px));
+  max-width: min(440px, calc(100vw - 24px)); padding: 16px;
+  border-radius: var(--dsw-radius-lg, 12px);
+  background: var(--dsw-specific-menu, #1e1e1e);
+  color: var(--dsw-alias-label-secondary, #adb2b8);
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 28px rgba(0,0,0,.4));
+  font-size: 12px; line-height: 18px; cursor: default;
+  max-height: calc(100dvh - 24px); overflow-x: hidden; overflow-y: auto;
+  /* Position is computed in JS (toggleOpen) because Electron's CSS anchor
+     sizing collapsed the panel. These are just safe defaults. */
+  height: fit-content;
+}
+.dbq-stat-title { display: flex; justify-content: space-between; gap: 16px;
+  margin-bottom: 8px; color: var(--dsw-alias-label-primary, #f9fafb); font-weight: 500; }
+.dbq-stat-title-value { font-variant-numeric: tabular-nums; }
+.dbq-stat-rule { margin-bottom: 10px; border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,.3)); }
+.dbq-stat-details { display: grid; grid-template-columns: minmax(76px, auto) minmax(0, 1fr);
+  gap: 6px 16px; margin: 0; color: var(--dsw-alias-label-tertiary, #9aa0a6); }
+.dbq-stat-details dt, .dbq-stat-details dd { min-width: 0; margin: 0; }
+.dbq-stat-details dd { color: var(--dsw-alias-label-secondary, #adb2b8);
+  font-variant-numeric: tabular-nums; text-align: right; }
 `

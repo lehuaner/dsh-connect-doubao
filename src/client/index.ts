@@ -31,6 +31,7 @@ import {
   type ComposerRightSlotProps,
   type ModelLabelSlotProps,
 } from './DoubaoRateControls.tsx'
+import { DoubaoCreditBadge, DoubaoTpsPill } from './DoubaoComposerStats.tsx'
 import { NAMESPACE, en, zh, translator } from './locales.ts'
 import type { DoubaoCardKey } from './locales.ts'
 
@@ -126,8 +127,8 @@ export function apply(ctx: DoubaoClientContext): void {
       }
     }
 
-    registerCard('plugins.bundle.config', 'dsh-connect-doubao')
-    registerCard('plugins.row.config', 'dsh-connect-doubao#dsh-connect-doubao')
+    registerCard('plugins.bundle.config', '@lehuan/dsh-connect-doubao')
+    registerCard('plugins.row.config', '@lehuan/dsh-connect-doubao#dsh-connect-doubao')
 
     /**
      * Top-level entry in the SETTINGS LEFT-HAND NAV — the surface the user
@@ -254,8 +255,48 @@ export function apply(ctx: DoubaoClientContext): void {
       }
     }
 
+    /**
+     * Merge the former `dsh-quota-dock-doubao` bundle into this plugin:
+     *  - credit badge in `conversation.input.left`;
+     *  - tps pill replacing the host `activity` cell in `conversation.composer.dock`.
+     * Both hide themselves unless the active model is Doubao. The tps pill uses
+     * the SAME id/order as the host pill plus an explicit lower `priority`: only
+     * dynamically loaded plugins get that priority for free, while a statically
+     * composed bundle must pass it — otherwise both entries sit at priority 0 and
+     * the list-slot registration throws (official replacement contract).
+     */
+    const registerMergedDock = (): void => {
+      try {
+        ctx.slots.inject('conversation.input.left' as never, () => (ctx.slots as unknown as {
+          register(options: { name: string; id: string; order: number }, component: unknown): () => void
+        }).register({
+          name: 'conversation.input.left',
+          id: 'doubao-quota-dock',
+          order: 31,
+        }, DoubaoCreditBadge))
+      } catch (error: unknown) {
+        console.error('[dsh-connect-doubao] credit badge slot failed to register:', error)
+      }
+      try {
+        // Register under a NEW id — never the host's `activity` — so other
+        // providers keep the untouched host pill. When a Doubao model is the
+        // last used one, DoubaoTpsPill marks the dock and scoped CSS hides the
+        // host `activity` pill, leaving only our Doubao tps reading visible.
+        ctx.slots.inject('conversation.composer.dock' as never, () => (ctx.slots as unknown as {
+          register(options: { name: string; id: string; order: number }, component: unknown): () => void
+        }).register({
+          name: 'conversation.composer.dock',
+          id: 'doubao-tps',
+          order: 0,
+        }, DoubaoTpsPill))
+      } catch (error: unknown) {
+        console.error('[dsh-connect-doubao] tps pill slot failed to register:', error)
+      }
+    }
+
     registerModelRateLabel()
     registerComposerRateControl()
+    registerMergedDock()
   } catch (error: unknown) {
     // Degrade silently on the page; developers see the cause in the console.
     console.error('[dsh-connect-doubao] client card failed to load (host provider unaffected):', error)

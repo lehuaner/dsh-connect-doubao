@@ -1,9 +1,13 @@
 {
-  "name": "dsh-connect-doubao",
-  "displayName": "DSH Connect Doubao",
-  "description": "把豆包（Doubao）账号接入 DeepSeek Harness：实时发现线上菜单模型、对话框直接展示计费倍率与对比、按需透传上游返回的 reasoning_content（不保证提供隐藏推理）、「工作任务」模型（走会员付费额度）、Seedream 生图，以及原生 Token 用量/会话统计与实时额度看板。只需浏览器扫码登录一次；仅 Windows x64，会话用 DPAPI 密封在本机。",
+  "name": "@lehuan/dsh-connect-doubao",
+  "displayName": "DSH Connect Doubao (lehuan)",
+  "description": "把豆包（Doubao）账号接入 DeepSeek Harness：实时发现线上菜单模型、对话框直接展示计费倍率与对比、按需透传上游返回的 reasoning_content（不保证提供隐藏推理）、「工作任务」模型（走会员付费额度）、Seedream 生图，以及原生 Token 用量/会话统计与实时额度看板。只需浏览器扫码登录一次；仅 Windows x64，会话用 DPAPI 密封在本机。本包为 lehuan 维护的衍生版本，原始项目由 Wahwayhale 开发。",
   "version": "0.9.0",
   "license": "MIT",
+  "author": "lehuan",
+  "contributors": [
+    "Wahwayhale"
+  ],
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
@@ -54,11 +58,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Wahwayhale/dsh-connect-doubao.git"
+    "url": "git+https://github.com/lehuaner/dsh-connect-doubao.git"
   },
-  "homepage": "https://github.com/Wahwayhale/dsh-connect-doubao#readme",
+  "homepage": "https://github.com/lehuaner/dsh-connect-doubao#readme",
   "bugs": {
-    "url": "https://github.com/Wahwayhale/dsh-connect-doubao/issues"
+    "url": "https://github.com/lehuaner/dsh-connect-doubao/issues"
   },
   "dsh": {
     "bundle": {

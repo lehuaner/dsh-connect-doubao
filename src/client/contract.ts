@@ -230,15 +230,19 @@ export const DOUBAO_SAVE_PATH = '/plugins/dsh-connect-doubao/__save'
 export const DOUBAO_CHECKIN_PATH = '/plugins/dsh-connect-doubao/checkin'
 
 /** What `GET/POST {DOUBAO_CHECKIN_PATH}` returns. */
-export interface DoubaoCheckinView {
-  ok: boolean
+export interface DoubaoCheckinAccountView {
+  accountId: string
   checkedIn: boolean
   date: string
   continuousDays: number
   rewardAmount: number
   rewardType: string
   at: number
-  /** True when the read came from the persisted record (no network call). */
+}
+
+export interface DoubaoCheckinView {
+  ok: boolean
+  accounts: DoubaoCheckinAccountView[]
   fromCache: boolean
   error: string | null
 }
@@ -265,6 +269,19 @@ export const DOUBAO_TOOL_EMULATION_FIELD = 'toolEmulation'
 
 /** Settings field holding per-model context-window overrides (tokens). */
 export const DOUBAO_CONTEXT_LIMITS_FIELD = 'contextLimits'
+
+/** Settings fields for the session-title prefix. */
+export const DOUBAO_TITLE_PREFIX_ENABLED_FIELD = 'titlePrefixEnabled'
+export const DOUBAO_TITLE_PREFIX_FIELD = 'titlePrefix'
+
+/** Read the title-prefix settings (default off). */
+export function titlePrefixOf(configured: unknown): { enabled: boolean; prefix: string } {
+  const raw = configured as { titlePrefixEnabled?: unknown; titlePrefix?: unknown } | undefined
+  return {
+    enabled: raw?.titlePrefixEnabled === true,
+    prefix: typeof raw?.titlePrefix === 'string' ? raw.titlePrefix : '',
+  }
+}
 
 /**
  * The built-in context window a model gets when the user sets no override.
@@ -428,6 +445,14 @@ export interface DoubaoSessionStatsEntryView {
   lastActiveAt: number
 }
 
+export interface DoubaoSessionTpsView {
+  sessionId: string
+  tps: number | null
+  lastTps: number | null
+  turns: number
+  lastActiveAt: number
+}
+
 export interface DoubaoLastTurnStatsView {
   at: number
   model: string
@@ -473,6 +498,7 @@ export interface DoubaoStatsView {
   }
   byModel: DoubaoModelStatsView[]
   sessions: DoubaoSessionStatsEntryView[]
+  bySessionId: DoubaoSessionTpsView[]
   lastTurn: DoubaoLastTurnStatsView | null
 }
 

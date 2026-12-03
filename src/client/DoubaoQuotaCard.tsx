@@ -37,6 +37,9 @@ import {
   enabledModelIdsOf,
   DOUBAO_TOOL_EMULATION_FIELD,
   DOUBAO_CONTEXT_LIMITS_FIELD,
+  DOUBAO_TITLE_PREFIX_ENABLED_FIELD,
+  DOUBAO_TITLE_PREFIX_FIELD,
+  titlePrefixOf,
   toolEmulationOf,
   contextLimitsOf,
   DOUBAO_DEFAULT_CONTEXT_WINDOW,
@@ -811,6 +814,36 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     }
   }, [persistField, t])
 
+  /** Session-title prefix (default off). */
+  const prefixCfg = titlePrefixOf(configured)
+  const [prefixError, setPrefixError] = useState<string | null>(null)
+  const [prefixDraft, setPrefixDraft] = useState<string | undefined>(undefined)
+  const onToggleTitlePrefix = useCallback(async (next: boolean): Promise<void> => {
+    setPrefixError(null)
+    try {
+      const committed = titlePrefixOf(await persistField(DOUBAO_TITLE_PREFIX_ENABLED_FIELD, next))
+      if (committed.enabled !== next) {
+        setPrefixError(t('models.saveFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' }))
+      }
+    } catch (error: unknown) {
+      setPrefixError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [persistField, t])
+  const onSaveTitlePrefix = useCallback(async (): Promise<void> => {
+    if (prefixDraft === undefined) return
+    setPrefixError(null)
+    try {
+      const committed = titlePrefixOf(await persistField(DOUBAO_TITLE_PREFIX_FIELD, prefixDraft))
+      if (committed.prefix !== prefixDraft) {
+        setPrefixError(t('models.saveFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' }))
+      } else {
+        setPrefixDraft(undefined)
+      }
+    } catch (error: unknown) {
+      setPrefixError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
+    }
+  }, [persistField, prefixDraft, t])
+
   /**
    * Save one model's context-window limit.
    *
@@ -859,7 +892,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
 
   // ---- daily check-in --------------------------------------------------
   const [checkin, setCheckin] = useState<DoubaoCheckinView | undefined>(undefined)
-  const [checkinBusy, setCheckinBusy] = useState(false)
+  const [checkinBusyId, setCheckinBusyId] = useState<string | null>(null)
   const [checkinError, setCheckinError] = useState<string | null>(null)
   const [auth, setAuth] = useState<DoubaoAuthView | undefined>(undefined)
   const [authLoading, setAuthLoading] = useState(true)
@@ -1002,15 +1035,21 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
 
   useEffect(() => { void loadCheckin() }, [loadCheckin])
 
-  /** Run today's check-in. The route is a no-op when today is already recorded. */
-  const onCheckin = useCallback(async (): Promise<void> => {
-    setCheckinBusy(true)
+  /**
+   * Run today's check-in for ONE account.
+   *
+   * `accountId` names the row the user pressed; the route resolves that
+   * account's own credentials and records the result under the same id, so
+   * account A signing in never makes account B look signed in.
+   */
+  const onCheckin = useCallback(async (accountId: string): Promise<void> => {
+    setCheckinBusyId(accountId)
     setCheckinError(null)
     try {
       const response = await fetch(DOUBAO_CHECKIN_PATH, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...WRITE_HEADERS },
-        body: JSON.stringify({ action: 'checkin' }),
+        body: JSON.stringify({ accountId }),
       })
       const detail = await response.json().catch(
         () => ({ error: `HTTP ${String(response.status)}` }),
@@ -1022,7 +1061,7 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
     } catch (error: unknown) {
       setCheckinError((error as Error)?.message ?? 'unknown error')
     } finally {
-      setCheckinBusy(false)
+      setCheckinBusyId(null)
     }
   }, [])
 
@@ -1359,11 +1398,40 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
                     {active && <span className="dbq-account-active-tag">{t('accounts.active')}</span>}
                   </span>
                   <span className="dbq-account-saved">{t('accounts.savedAt', { time: formatAccountSavedAt(entry.savedAt) })}</span>
+                  {(() => {
+                    const record = checkin?.accounts.find((item) => item.accountId === entry.id)
+                    const done = record?.checkedIn === true
+                    return (
+                      <span className={done ? 'dbq-account-checkin dbq-account-checkin-done' : 'dbq-account-checkin'}>
+                        {done
+                          ? `${t('checkin.done')}${record !== undefined && record.continuousDays > 0 ? ` · ${t('checkin.days', { days: String(record.continuousDays) })}` : ''}`
+                          : t('checkin.notYet')}
+                      </span>
+                    )
+                  })()}
                   {confirmRemoveId === entry.id && (
                     <span className="dbq-account-confirm">{t('accounts.removeConfirm', { label: entry.label })}</span>
                   )}
                 </div>
                 <div className="dbq-account-actions">
+                  {(() => {
+                    const record = checkin?.accounts.find((item) => item.accountId === entry.id)
+                    const done = record?.checkedIn === true
+                    const checking = checkinBusyId === entry.id
+                    return (
+                      <button
+                        type="button"
+                        className="dbq-btn dbq-primary"
+                        onClick={() => void onCheckin(entry.id)}
+                        disabled={busy || done || checking}
+                        title={done
+                          ? `${t('checkin.done')}${record !== undefined && record.rewardAmount > 0 ? ` · ${t('checkin.reward', { amount: String(record.rewardAmount) })}` : ''}`
+                          : t('checkin.button')}
+                      >
+                        {checking ? t('checkin.checking') : done ? t('checkin.done') : t('checkin.button')}
+                      </button>
+                    )
+                  })()}
                   {editingId === entry.id ? (
                     <>
                       <button
@@ -1576,41 +1644,45 @@ export function DoubaoQuotaCard(props: DoubaoCardProps): ReactElement {
         {toolsError !== null && <span className="dbq-error">{toolsError}</span>}
       </div>
 
-      {/* ---- daily check-in -------------------------------------------- */}
+      {/* ---- session title prefix ---------------------------------------- */}
       <div className="dbq-section">
         <div className="dbq-section-title">
-          <span>{t('checkin.title')}</span>
-          <span className="dbq-count">
-            {checkin?.checkedIn === true ? t('checkin.done') : t('checkin.notYet')}
-          </span>
+          <span>{t('titlePrefix.title')}</span>
+          <span className="dbq-count">{prefixCfg.enabled ? t('titlePrefix.enabled') : t('titlePrefix.disabled')}</span>
         </div>
-        <div className="dbq-note">{t('checkin.auto')}</div>
-        {checkin !== undefined && checkin.checkedIn && (
-          <div className="dbq-row">
-            <div className="dbq-row-head">
-              <span className="dbq-label">{checkin.date}</span>
-              <span className="dbq-meta">
-                {t('checkin.days', { days: String(checkin.continuousDays) })}
-                {checkin.rewardAmount > 0 ? ` · ${t('checkin.reward', { amount: String(checkin.rewardAmount) })}` : ''}
-              </span>
-            </div>
-          </div>
-        )}
-        <div className="dbq-actions">
-          <button
-            type="button"
-            className="dbq-btn dbq-primary"
-            onClick={() => void onCheckin()}
-            disabled={!canWrite || checkinBusy || checkin?.checkedIn === true}
-          >
-            {checkinBusy ? t('checkin.checking') : t('checkin.button')}
+        <div className="dbq-note">{t('titlePrefix.note')}</div>
+        <label className="dbq-model">
+          <input
+            type="checkbox"
+            checked={prefixCfg.enabled}
+            disabled={!canWrite}
+            onChange={event => void onToggleTitlePrefix(event.currentTarget.checked)}
+          />
+          <span className="dbq-model-main">
+            <span className="dbq-model-name"><span>{t('titlePrefix.toggle')}</span></span>
+          </span>
+        </label>
+        <div className="dbq-row">
+          <input
+            type="text"
+            className="dbq-prefix-input"
+            disabled={!canWrite || !prefixCfg.enabled}
+            placeholder={t('titlePrefix.placeholder')}
+            value={prefixDraft ?? prefixCfg.prefix}
+            onChange={event => setPrefixDraft(event.currentTarget.value)}
+            onBlur={() => void onSaveTitlePrefix()}
+            onKeyDown={event => { if (event.key === 'Enter') void onSaveTitlePrefix() }}
+          />
+          <button type="button" className="dbq-btn" onClick={() => void onSaveTitlePrefix()}
+            disabled={!canWrite || !prefixCfg.enabled || prefixDraft === undefined}>
+            {t('titlePrefix.save')}
           </button>
         </div>
-        <div className="dbq-note">{t('checkin.note')}</div>
-        {checkinError !== null && (
-          <span className="dbq-error">{t('checkin.failed', { reason: checkinError })}</span>
-        )}
+        {prefixError !== null && <span className="dbq-error">{prefixError}</span>}
       </div>
+
+
+      {/* Check-in runs per account, inline in the account rows above. */}
     </div>
   )
 }

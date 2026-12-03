@@ -48,9 +48,9 @@ import {
   modeIdOf,
   DEFAULT_BOT_ID,
 } from './doubao-upstream.ts'
-import { CONTEXT_LIMITS_FIELD, ENABLED_MODEL_IDS_FIELD, TASK_DESKTOP_UA_FIELD, TOOL_EMULATION_FIELD, catalogAtSaveOf, contextLimitsOf, effectiveIds, profileDirOf, taskDesktopUaOf, toolEmulationOf } from './doubao-config.ts'
+import { CONTEXT_LIMITS_FIELD, ENABLED_MODEL_IDS_FIELD, TASK_DESKTOP_UA_FIELD, TITLE_PREFIX_ENABLED_FIELD, TITLE_PREFIX_FIELD, TOOL_EMULATION_FIELD, catalogAtSaveOf, contextLimitsOf, effectiveIds, profileDirOf, taskDesktopUaOf, titlePrefixOf, toolEmulationOf } from './doubao-config.ts'
 import { runDoubaoCheckin } from './doubao-checkin.ts'
-import { loadDoubaoCredentials } from './doubao-auth.ts'
+import { listAccounts, loadCredentialsForAccount, loadDoubaoCredentials } from './doubao-auth.ts'
 import { branchGate, selectBranchSource } from './doubao-branch.ts'
 import { trace } from './doubao-trace.ts'
 import { writeStoredSetting, saveEnabledModelSelection, readStoredSettings, withStoredSettings } from './doubao-store.ts'
@@ -129,6 +129,7 @@ export * from './doubao-tokens.ts'
 export * from './doubao-stats.ts'
 export * from './doubao-checkin.ts'
 export * from './doubao-checkin-cdp.ts'
+export * from './doubao-abogus.ts'
 export {
   doubaoQuotaView,
   registerDoubaoQuotaRoute,
@@ -320,6 +321,21 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
       // Read live so a settings change takes effect without a host restart.
       toolEmulation: () => toolEmulationOf(current),
       stats,
+      titlePrefix: () => titlePrefixOf(current),
+      // Let the shim correct a provisional session title once Doubao has
+      // generated its own asynchronous conversation name (second title event).
+      renameSession: async (sessionId, title) => {
+        try {
+          const remote = (ctx as unknown as {
+            remote?: { session?: { rename?: (req: { sessionId: string; title: string }) => Promise<{ ok?: boolean }> } }
+          }).remote
+          if (remote?.session?.rename === undefined) return false
+          const result = await remote.session.rename({ sessionId, title })
+          return result.ok === true
+        } catch {
+          return false
+        }
+      },
     })
     let invalidateAdapter: (() => void) | undefined
     notifyAdapters = (): void => {
@@ -671,39 +687,51 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
     ctx.inject(['webServer'], (webCtx) => {
       try {
         const disposeQuota = registerDoubaoQuotaRoute(webCtx)
-        const disposeCheckin = registerDoubaoCheckinRoute(webCtx)
+        const disposeCheckin = registerDoubaoCheckinRoute(webCtx, {
+          resolveAccountCredentials: (accountId: string) => (accountId === ''
+            ? loadDoubaoCredentials()
+            : loadCredentialsForAccount(accountId)),
+          listAccountIds: () => listAccounts().map((account) => account.id),
+        })
         /**
          * Daily check-in scheduler — modelled on dsh-zcode-startplan.
          *
          * A 60s heartbeat only DECIDES whether to run; the work happens at most
          * once per CHECKIN_INTERVAL_MS. Two guards keep it polite: a 30s grace
-         * after startup (so the credential cache is warm), and the persisted
-         * date, so an account that already signed today is never asked again.
-         * A failure is not recorded, so the next window retries.
+         * after startup (so the credential cache is warm), and the per-account
+         * persisted date, so an account that already signed today is never asked
+         * again. A failure is not recorded, so the next window retries.
+         *
+         * EVERY saved account is visited: check-in is a per-account entitlement,
+         * so leaving the inactive ones alone would silently skip their reward.
          */
         const CHECKIN_INTERVAL_MS = 6 * 60 * 60_000
         const CHECKIN_FIRST_GRACE_MS = 30_000
         const checkinStartedAt = Date.now()
         let lastCheckinRunAt = 0
+        const runCheckinForAllAccounts = async (): Promise<void> => {
+          const ids = listAccounts().map((account) => account.id)
+          for (const accountId of ids) {
+            try {
+              const credentials = loadCredentialsForAccount(accountId)
+              if (!credentials.ok) continue
+              const outcome = await runDoubaoCheckin(credentials, { accountId })
+              if (outcome.error !== null) {
+                ctx.logger?.warn?.(`dsh-connect-doubao: check-in failed (${accountId.slice(0, 6)}): ${outcome.error}`)
+              }
+            } catch (error: unknown) {
+              // One account must never abort the sweep for the others.
+              ctx.logger?.warn?.('dsh-connect-doubao: check-in tick failed for an account', error)
+            }
+          }
+        }
         const checkinTimer = setInterval(() => {
           if (disposed) return
           const now = Date.now()
           if (now - checkinStartedAt < CHECKIN_FIRST_GRACE_MS) return
           if (lastCheckinRunAt !== 0 && now - lastCheckinRunAt < CHECKIN_INTERVAL_MS) return
           lastCheckinRunAt = now
-          void (async () => {
-            try {
-              const credentials = loadDoubaoCredentials()
-              if (!credentials.ok) return
-              const outcome = await runDoubaoCheckin(credentials)
-              if (outcome.error !== null) {
-                ctx.logger?.warn?.(`dsh-connect-doubao: check-in failed: ${outcome.error}`)
-              }
-            } catch (error: unknown) {
-              // A scheduler must never take the plugin down.
-              ctx.logger?.warn?.('dsh-connect-doubao: check-in tick failed', error)
-            }
-          })()
+          void runCheckinForAllAccounts().catch(() => {})
         }, 60_000)
         ;(checkinTimer as { unref?: () => void }).unref?.()
         const disposeCatalog = registerDoubaoCatalogRoute(webCtx, {
@@ -753,6 +781,10 @@ export function apply(ctx: DoubaoPluginContext, config: DoubaoSettings = { enabl
               } else if (field === TASK_DESKTOP_UA_FIELD && typeof value === 'string') {
                 const ua = taskDesktopUaOf({ taskDesktopUa: value })
                 if (ua !== undefined) next.taskDesktopUa = ua
+              } else if (field === TITLE_PREFIX_ENABLED_FIELD && typeof value === 'boolean') {
+                next.titlePrefixEnabled = value
+              } else if (field === TITLE_PREFIX_FIELD && typeof value === 'string') {
+                next.titlePrefix = value
               }
               onSettingsChanged(next)
             },

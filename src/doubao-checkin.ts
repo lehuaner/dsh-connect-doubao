@@ -1,5 +1,5 @@
 /**
- * Doubao daily check-in (「签到」).
+ * Doubao daily check-in (「签到」), tracked PER ACCOUNT.
  *
  * ## The endpoint
  *
@@ -14,6 +14,13 @@
  * is safe to repeat, but a second request on the same day is skipped entirely
  * (the user's requirement: do not touch an account that already signed today).
  *
+ * ## Per-account state
+ *
+ * Every saved account has its own record, keyed by the account id, because
+ * check-in is a per-account entitlement: account A signing in must not make the
+ * card claim that account B also did. The card renders one status + button per
+ * account row.
+ *
  * ## Why there is no "status" probe
  *
  * `ug/campaign/landing/get` returns EMPTY landing cards in this build
@@ -26,12 +33,19 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { buildHeaders, buildQueryUrl } from './doubao-upstream.ts'
+import { buildHeaders, buildQueryUrl, clientParam } from './doubao-upstream.ts'
+import { DOUBAO_SIGN_DEFAULTS, signUrl } from './doubao-abogus.ts'
 import { runCheckinViaPage } from './doubao-checkin-cdp.ts'
 import type { DoubaoCredentials } from './doubao-auth.ts'
 
 /** The check-in endpoint. */
 const CHECKIN_ENDPOINT = 'https://www.doubao.com/alice/ug/campaign/landing/checkin'
+
+/** Campaign card listing — tells us the CURRENT card_id and whether claimable. */
+const LANDING_GET_ENDPOINT = 'https://www.doubao.com/alice/ug/campaign/landing/get'
+
+/** Campaign event report — the activation + click handshake the client sends. */
+const LANDING_REPORT_ENDPOINT = 'https://www.doubao.com/alice/ug/campaign/landing/report'
 
 /** The scene the desktop client sends. */
 const CHECKIN_SCENE = 'pc_incentive_task_mvp_v3'
@@ -54,12 +68,24 @@ export interface DoubaoCheckinResult {
   at: number
 }
 
-/** Persisted state: the last successful check-in, so a second call is skipped. */
-export interface DoubaoCheckinState {
+/** One account's check-in record. */
+export interface DoubaoCheckinRecord {
   /** `YYYY-MM-DD` of the last claimed day, or an empty string. */
   lastCheckinDate: string
   /** The last result, for the card to render without a new request. */
   last: DoubaoCheckinResult | null
+}
+
+/** Persisted state: one record per account id. */
+export interface DoubaoCheckinState {
+  version: 1
+  /** account id → record. */
+  accounts: Record<string, DoubaoCheckinRecord>
+}
+
+/** An empty record. */
+export function emptyRecord(): DoubaoCheckinRecord {
+  return { lastCheckinDate: '', last: null }
 }
 
 /** Where the state lives (next to the other plugin files, not a credential). */
@@ -67,17 +93,36 @@ export function checkinStatePath(): string {
   return join(homedir(), '.dsh', 'dsh-connect-doubao-checkin.json')
 }
 
-/** Read the persisted state; a missing or corrupt file reads as "never". */
+/**
+ * Read the persisted state; a missing or corrupt file reads as empty.
+ *
+ * A LEGACY flat file (`{lastCheckinDate, last}`) is not attributed to any
+ * account — the old shape predates per-account tracking, and guessing which
+ * account it belonged to would either skip a real check-in or claim one that
+ * never happened. Ignoring it costs at most one idempotent request per account.
+ */
 export function readCheckinState(path: string = checkinStatePath()): DoubaoCheckinState {
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<DoubaoCheckinState>
-    const date = typeof parsed.lastCheckinDate === 'string' ? parsed.lastCheckinDate : ''
-    const last = parsed.last !== null && typeof parsed.last === 'object'
-      ? (parsed.last as DoubaoCheckinResult)
-      : null
-    return { lastCheckinDate: date, last }
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
+      version?: unknown
+      accounts?: unknown
+    }
+    if (parsed?.version !== 1 || parsed.accounts === null || typeof parsed.accounts !== 'object') {
+      return { version: 1, accounts: {} }
+    }
+    const accounts: Record<string, DoubaoCheckinRecord> = {}
+    for (const [id, raw] of Object.entries(parsed.accounts as Record<string, unknown>)) {
+      if (raw === null || typeof raw !== 'object') continue
+      const record = raw as Partial<DoubaoCheckinRecord>
+      const date = typeof record.lastCheckinDate === 'string' ? record.lastCheckinDate : ''
+      const last = record.last !== null && typeof record.last === 'object'
+        ? (record.last as DoubaoCheckinResult)
+        : null
+      accounts[id] = { lastCheckinDate: date, last }
+    }
+    return { version: 1, accounts }
   } catch {
-    return { lastCheckinDate: '', last: null }
+    return { version: 1, accounts: {} }
   }
 }
 
@@ -89,6 +134,11 @@ export function writeCheckinState(state: DoubaoCheckinState, path: string = chec
   renameSync(temp, path)
 }
 
+/** One account's record from a loaded state. */
+export function recordFor(state: DoubaoCheckinState, accountId: string): DoubaoCheckinRecord {
+  return state.accounts[accountId] ?? emptyRecord()
+}
+
 /** Today in the machine's local zone as `YYYY-MM-DD`. */
 export function localDateKey(now = Date.now()): string {
   const d = new Date(now)
@@ -98,27 +148,37 @@ export function localDateKey(now = Date.now()): string {
   return `${y}-${m}-${day}`
 }
 
-/** True when the persisted state says today is already claimed. */
-export function isCheckedInToday(state: DoubaoCheckinState, now = Date.now()): boolean {
-  return state.lastCheckinDate !== '' && state.lastCheckinDate === localDateKey(now)
+/** True when this record says today is already claimed. */
+export function isCheckedInToday(record: DoubaoCheckinRecord, now = Date.now()): boolean {
+  return record.lastCheckinDate !== '' && record.lastCheckinDate === localDateKey(now)
 }
 
 /**
- * Perform (or skip) today's check-in.
+ * Perform (or skip) today's check-in for ONE account.
  *
  * Returns the previous result WITHOUT any network call when today is already
- * recorded — that is the "don't touch an account that already signed today"
- * requirement. A failed request is NOT recorded, so the next tick retries.
+ * recorded for this account — that is the "don't touch an account that already
+ * signed today" requirement. A failed request is NOT recorded, so the next tick
+ * retries.
  */
 export async function runDoubaoCheckin(
   credentials: DoubaoCredentials,
-  options: { now?: number; statePath?: string; force?: boolean; usePage?: boolean } = {},
+  options: {
+    now?: number
+    statePath?: string
+    force?: boolean
+    usePage?: boolean
+    /** Which account this request belongs to; `''` when unknown. */
+    accountId?: string
+  } = {},
 ): Promise<{ result: DoubaoCheckinResult | null; skipped: boolean; error: string | null }> {
   const now = options.now ?? Date.now()
   const statePath = options.statePath ?? checkinStatePath()
+  const accountId = options.accountId ?? ''
   const state = readCheckinState(statePath)
-  if (options.force !== true && isCheckedInToday(state, now)) {
-    return { result: state.last, skipped: true, error: null }
+  const record = recordFor(state, accountId)
+  if (options.force !== true && isCheckedInToday(record, now)) {
+    return { result: record.last, skipped: true, error: null }
   }
   const url = buildQueryUrl(CHECKIN_ENDPOINT, credentials.pairs.get('msToken'), null, true)
   const headers = buildHeaders(credentials, {
@@ -127,46 +187,82 @@ export async function runDoubaoCheckin(
   }, null)
   delete headers['last-event-id']
   /**
-   * TRY THE REAL PAGE FIRST.
+   * THE FULL CLIENT HANDSHAKE.
    *
-   * This endpoint is guarded by the `a_bogus` signature, which only the official
-   * page can compute. A direct HTTP call returns `710010702 系统错误` no matter
-   * how the query is shaped (measured across three parameter variants,
-   * 2026-12-02). Running the fetch inside the signed-in page lets it sign itself.
+   * A bare `/landing/checkin` call is not enough: measured 2026-12-03, it answers
+   * `710010702` even with a valid signature, the current `card_id`, and verbatim
+   * captured headers. The desktop client performs four steps and only then claims:
+   *
+   *   1. `/landing/report` `cold_start` — activation evidence (the same
+   *      "report activity first, then claim" discipline dsh-zcode-startplan
+   *      documents for its own campaign);
+   *   2. `/landing/get` — the CURRENT card, whose `card_id` is re-minted per
+   *      request (so a captured id is always stale);
+   *   3. `/landing/report` with `biz_event_name: 'check_in'` and that card id —
+   *      the click the server expects before the claim;
+   *   4. `/landing/checkin` — the claim itself.
+   *
+   * Every call is signed with `a_bogus`, which is what makes this endpoint family
+   * reachable at all: without it `/landing/get` also answers `710010702`.
    */
-  let payloadFromPage: Record<string, unknown> | null = null
-  // `usePage` is opt-in so tests (and hosts without a debugging port) go straight
-  // to the HTTP path instead of probing CDP on every call.
-  if (options.usePage !== false) {
-    const viaPage = await runCheckinViaPage()
-    if (viaPage.error === null && viaPage.body !== null) {
-      payloadFromPage = viaPage.body
+  const post = async (endpoint: string, payload: unknown): Promise<Record<string, unknown> | null> => {
+    const body = JSON.stringify(payload)
+    const unsigned = buildQueryUrl(endpoint, credentials.pairs.get('msToken'), null, true)
+    const signed = signUrl(unsigned, body, {
+      userAgent: String(headers['user-agent'] ?? headers['User-Agent'] ?? ''),
+      aid: Number(clientParam('aid')),
+      pageId: DOUBAO_SIGN_DEFAULTS.pageId,
+      sdkVersion: DOUBAO_SIGN_DEFAULTS.sdkVersion,
+    })
+    try {
+      const res = await fetch(signed, { method: 'POST', headers, body })
+      if (!res.ok) return null
+      return await res.json() as Record<string, unknown>
+    } catch {
+      return null
     }
   }
-  if (payloadFromPage !== null) {
-    return finishCheckin(payloadFromPage, now, statePath)
+
+  // 1) activation evidence
+  await post(LANDING_REPORT_ENDPOINT, { event_type: 'cold_start', biz_event_name: 'cold_start' })
+
+  // 2) the current card (its card_id changes per request)
+  const landing = await post(LANDING_GET_ENDPOINT, {})
+  if (landing === null) {
+    // A failed card read is NOT "nothing to claim" — report it so the caller (and
+    // the scheduler) can retry instead of silently marking the day done.
+    return { result: null, skipped: false, error: 'checkin handshake failed: campaign card unavailable' }
+  }
+  const cards = ((landing.data as { landing_cards?: Array<Record<string, unknown>> } | undefined)?.landing_cards) ?? []
+  const card = cards.find((entry) => {
+    const buttons = Array.isArray(entry.buttons) ? entry.buttons as Array<Record<string, unknown>> : []
+    return buttons.some((button) => button.button_id === 'checkin')
+  })
+  if (card === undefined) {
+    // No claimable card: today is already claimed, or nothing is on offer.
+    return { result: null, skipped: true, error: null }
   }
 
-  let response: Response
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ scene: CHECKIN_SCENE }),
+  // 3) click report with the CURRENT card id
+  const cardId = typeof card.card_id === 'string' ? card.card_id : ''
+  if (cardId !== '') {
+    await post(LANDING_REPORT_ENDPOINT, {
+      event_type: 'user_operate',
+      biz_event_name: 'check_in',
+      card_event: {
+        card_id: cardId,
+        button_id: 'checkin',
+        event_id: String(Date.now()) + '-' + Math.random().toString(36).slice(2, 10),
+      },
     })
-  } catch (error: unknown) {
-    return { result: null, skipped: false, error: (error as Error)?.message ?? 'network error' }
   }
-  if (!response.ok) {
-    return { result: null, skipped: false, error: `HTTP ${String(response.status)}` }
+
+  // 4) claim
+  const payload = await post(CHECKIN_ENDPOINT, { scene: CHECKIN_SCENE })
+  if (payload === null) {
+    return { result: null, skipped: false, error: 'checkin request failed' }
   }
-  let payload: any
-  try {
-    payload = await response.json()
-  } catch {
-    return { result: null, skipped: false, error: 'checkin response is not JSON' }
-  }
-  return finishCheckin(payload as Record<string, unknown>, now, statePath)
+  return finishCheckin(payload, now, statePath, accountId)
 }
 
 /** Turn one server response into a result and persist a claimed day. */
@@ -174,6 +270,7 @@ function finishCheckin(
   payload: Record<string, unknown>,
   now: number,
   statePath: string,
+  accountId: string,
 ): { result: DoubaoCheckinResult | null; skipped: boolean; error: string | null } {
   if (payload?.code !== 0) {
     return {
@@ -195,7 +292,9 @@ function finishCheckin(
   // Record only a claimed day: a failed/odd response must be retried next tick.
   if (result.checkedIn) {
     try {
-      writeCheckinState({ lastCheckinDate: localDateKey(now), last: result }, statePath)
+      const state = readCheckinState(statePath)
+      state.accounts[accountId] = { lastCheckinDate: localDateKey(now), last: result }
+      writeCheckinState(state, statePath)
     } catch {
       // A write failure costs one extra idempotent call tomorrow; never fatal.
     }

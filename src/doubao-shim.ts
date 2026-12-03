@@ -800,6 +800,18 @@ export interface DoubaoShimOptions {
   toolEmulation?: () => boolean
   /** Optional shared stats tracker; defaults to a per-shim instance. */
   stats?: DoubaoStatsTracker
+  /**
+   * Rename a DSH session after the fact. Injected by the host adapter so the
+   * title request can answer instantly with a local title, then correct it
+   * once Doubao's own (asynchronously generated) conversation name is known.
+   * Returns true when the rename landed.
+   */
+  renameSession?: (sessionId: string, title: string) => Promise<boolean>
+  /**
+   * Read the per-session title prefix setting live. Applied to both the local
+   * provisional title and the Doubao-corrected title.
+   */
+  titlePrefix?: () => { enabled: boolean; prefix: string }
 }
 
 /**
@@ -1241,6 +1253,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
     accounting: {
       modelId: string
       sessionKey: string | undefined
+      dshSessionId?: string | undefined
       isContinuationTurn: boolean
       cachedPrefixMessages: number
       emulatedContractText: string
@@ -1576,6 +1589,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
       statsTracker.recordSuccess({
         model: accounting.modelId,
         ...(accounting.sessionKey !== undefined ? { sessionKey: accounting.sessionKey } : {}),
+        ...(accounting.dshSessionId !== undefined ? { dshSessionId: accounting.dshSessionId } : {}),
         stream: true,
         continuation: accounting.isContinuationTurn,
         usage,
@@ -1893,6 +1907,12 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
        */
       if (isTitleGeneration(parsed.messages)) {
         const embeddedUser = titleFromGenerationRequest(parsed.messages)
+        const withPrefix = (title: string): string => {
+          const cfg = options.titlePrefix?.()
+          if (cfg === undefined || !cfg.enabled || cfg.prefix.trim() === '') return title
+          const p = cfg.prefix.trim()
+          return title.startsWith(p) ? title : `${p}${title}`
+        }
         // `remember()` stores the thread under `sid:<dshSessionId>` when the
         // host sends a session id (the normal case), NOT under the transcript
         // hash. Use the SAME continuityKey here, or the lookup always misses —
@@ -1902,43 +1922,51 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
           : (embeddedUser === undefined
             ? sessionKeyOf(parsed.messages)
             : sessionKeyOf([{ role: 'user', content: embeddedUser }]))
-        // The title request arrives BEFORE the work request in practice
-        // (measured 14:27:31.418 vs .637): wait briefly for the work request
-        // to establish the conversation. Doubao's SSE_ACK lands within ~2s.
-        const TITLE_CONV_WAIT_MS = 4_000
-        const TITLE_CONV_POLL_MS = 150
-        const deadline = Date.now() + TITLE_CONV_WAIT_MS
-        let titleConvId = sessions.get(titleContinuityKey)?.conversationId
-        while ((titleConvId === undefined || titleConvId === '') && Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, TITLE_CONV_POLL_MS))
-          titleConvId = sessions.get(titleContinuityKey)?.conversationId
-        }
-        trace('shim', 'session title waited for conversation', { waited: titleConvId !== undefined, key: titleContinuityKey?.slice(0, 8) })
-        let titleText: string | undefined
-        if (titleConvId !== undefined && titleConvId !== '') {
-          // Doubao assigns the real name asynchronously: a fresh conversation
-          // starts as "新对话" and is replaced by a concise title seconds later.
-          // Poll until it is meaningful (bounded), then use that exact name.
-          const nameDeadline = Date.now() + 6_000
-          let name = await fetchConversationName(credentials, titleConvId)
-          while (
-            (name === undefined || name === '' || /^新对话$|^new chat$/i.test(name))
-            && Date.now() < nameDeadline
-          ) {
-            await new Promise((resolve) => setTimeout(resolve, TITLE_CONV_POLL_MS))
-            name = await fetchConversationName(credentials, titleConvId)
-          }
-          titleText = name === undefined || name === '' || /^新对话$|^new chat$/i.test(name)
-            ? undefined
-            : name
-        }
-        if (titleText === undefined || titleText === '') {
-          titleText = embeddedUser
+        /**
+         * Answer IMMEDIATELY with a local title (condensed user message), then
+         * correct it in the background once Doubao has generated its own
+         * conversation name. DSH supports a second `session/title` event via
+         * `remote.session.rename`, so the title is not one-shot.
+         */
+        const titleText = embeddedUser === undefined ? undefined : withPrefix(condenseTitle(embeddedUser))
+        if (
+          titleContinuityKey !== undefined
+          && dshSessionId !== undefined
+          && options.renameSession !== undefined
+        ) {
+          void (async () => {
+            const convPollDeadline = Date.now() + 30_000
+            let convId = sessions.get(titleContinuityKey)?.conversationId
+            while ((convId === undefined || convId === '') && Date.now() < convPollDeadline) {
+              await new Promise((resolve) => setTimeout(resolve, 300))
+              convId = sessions.get(titleContinuityKey)?.conversationId
+            }
+            if (convId === undefined || convId === '') return
+            // Doubao replaces "新对话" with a concise name asynchronously —
+            // this can take tens of seconds. Poll while it is still generic.
+            const namePollDeadline = Date.now() + 60_000
+            let name = await fetchConversationName(credentials, convId)
+            while (
+              (name === undefined || name === '' || /^新对话$|^new chat$/i.test(name))
+              && Date.now() < namePollDeadline
+            ) {
+              await new Promise((resolve) => setTimeout(resolve, 1_000))
+              name = await fetchConversationName(credentials, convId)
+            }
+            if (name === undefined || name === '' || /^新对话$|^new chat$/i.test(name)) return
+            const prefixedName = withPrefix(name)
+            const landed = await options.renameSession!(dshSessionId, prefixedName)
+            trace('shim', 'session title corrected from Doubao', {
+              from: titleText?.slice(0, 20) ?? '(none)',
+              to: name.slice(0, 30),
+              landed,
+            })
+          })().catch(() => {})
         }
         if (titleText !== undefined && titleText !== '') {
-          trace('shim', 'session title answered', {
-            source: titleConvId !== undefined && titleConvId !== '' ? 'doubao-name' : 'user-message',
+          trace('shim', 'session title answered locally', {
             name: titleText.slice(0, 30),
+            correctionScheduled: dshSessionId !== undefined && options.renameSession !== undefined,
           })
           const titleId = `doubao-title-${randomBytes(8).toString('hex')}`
             const titleModel = typeof parsed.model === 'string'
@@ -2682,6 +2710,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         statsTracker.recordSuccess({
           model: sent.id,
           ...(sessionKey !== undefined ? { sessionKey } : {}),
+          ...(dshSessionId !== undefined ? { dshSessionId } : {}),
           stream: false,
           continuation: isContinuationTurn,
           usage,
@@ -2740,6 +2769,7 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
         {
           modelId: sent.id,
           sessionKey,
+          dshSessionId,
           isContinuationTurn,
           cachedPrefixMessages,
           emulatedContractText,

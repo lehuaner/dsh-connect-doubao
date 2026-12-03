@@ -3,4 +3,4 @@
 # Chromium cookie jar in-process); no separate login flow is started.
 - insert:
     - id: dsh-connect-doubao
-      name: dsh-connect-doubao
+      name: '@lehuan/dsh-connect-doubao'

@@ -5,9 +5,11 @@
 > 外加一块**只读**额度看板（可用额度汇总 / 套餐积分 / 活动赠送额度，含重置与到期倒计时）。
 > 登录方式只有一种：**浏览器扫码登录一次**。仅 Windows x64 —— 会话用 Windows DPAPI 密封在本机。
 
-[![npm version](https://img.shields.io/npm/v/dsh-connect-doubao.svg)](https://www.npmjs.com/package/dsh-connect-doubao)
-[![license](https://img.shields.io/npm/l/dsh-connect-doubao.svg)](./LICENSE)
+[![npm version](https://img.shields.io/npm/v/@lehuan/dsh-connect-doubao.svg)](https://www.npmjs.com/package/@lehuan/dsh-connect-doubao)
+[![license](https://img.shields.io/npm/l/@lehuan/dsh-connect-doubao.svg)](./LICENSE)
 [![dshfind](https://img.shields.io/badge/dshmarket-dshfind-blueviolet)](https://dshfind.dev)
+
+> **衍生说明**：本仓库是 [Wahwayhale/dsh-connect-doubao](https://github.com/Wahwayhale/dsh-connect-doubao) 的衍生版本，由 **lehuan** 维护发布；原始项目及其版权归 Wahwayhale 所有（MIT）。
 
 ![豆包卡片：额度面板与模型清单](docs/assets/dsh-connect-doubao-quota-card.png)
 

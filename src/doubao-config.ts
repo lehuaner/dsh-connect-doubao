@@ -91,6 +91,24 @@ export interface DoubaoSettings {
    * UA，无需改代码。只在 task 路径生效，普通聊天仍用登录浏览器的网页 UA。
    */
   taskDesktopUa?: string
+  /** Prepend a fixed prefix to every new Doubao session title. Default off. */
+  titlePrefixEnabled?: boolean
+  /** The fixed prefix text (used only when titlePrefixEnabled is true). */
+  titlePrefix?: string
+}
+
+/** The settings field holding the title-prefix switch. */
+export const TITLE_PREFIX_ENABLED_FIELD = 'titlePrefixEnabled'
+
+/** The settings field holding the title prefix text. */
+export const TITLE_PREFIX_FIELD = 'titlePrefix'
+
+/** Read the title-prefix settings, with safe defaults (disabled). */
+export function titlePrefixOf(config: unknown): { enabled: boolean; prefix: string } {
+  const raw = config as { titlePrefixEnabled?: unknown; titlePrefix?: unknown } | undefined
+  const enabled = raw?.titlePrefixEnabled === true
+  const prefix = typeof raw?.titlePrefix === 'string' ? raw.titlePrefix : ''
+  return { enabled, prefix }
 }
 
 /** The settings field holding the tool-emulation switch. */

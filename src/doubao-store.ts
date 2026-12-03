@@ -43,6 +43,9 @@ import {
   contextLimitsOf,
   enabledIdsOf,
   profileDirOf,
+  titlePrefixOf,
+  TITLE_PREFIX_ENABLED_FIELD,
+  TITLE_PREFIX_FIELD,
   type DoubaoSettings,
 } from './doubao-config.ts'
 
@@ -64,6 +67,9 @@ function normalise(raw: unknown): Partial<DoubaoSettings> {
   if (typeof profile === 'string') out.profileDir = profile
   const limits = contextLimitsOf(raw)
   if (Object.keys(limits).length > 0) out.contextLimits = limits
+  const prefixCfg = titlePrefixOf(raw)
+  if (prefixCfg.enabled) out.titlePrefixEnabled = true
+  if (prefixCfg.prefix !== '') out.titlePrefix = prefixCfg.prefix
   return out
 }
 
@@ -111,6 +117,8 @@ export function withStoredSettings(config: unknown, path: string = settingsFileP
     contextLimits: Object.keys(stored.contextLimits ?? {}).length > 0
       ? stored.contextLimits!
       : base.contextLimits,
+    titlePrefixEnabled: stored.titlePrefixEnabled ?? titlePrefixOf(config).enabled,
+    titlePrefix: stored.titlePrefix ?? titlePrefixOf(config).prefix,
   } as DoubaoSettings
 }
 
@@ -132,6 +140,8 @@ export function writeStoredSetting(
     && field !== TOOL_EMULATION_FIELD
     && field !== PROFILE_DIR_FIELD
     && field !== CONTEXT_LIMITS_FIELD
+    && field !== TITLE_PREFIX_ENABLED_FIELD
+    && field !== TITLE_PREFIX_FIELD
   ) {
     throw new Error(`field ${field} is not persistable`)
   }
@@ -147,6 +157,12 @@ export function writeStoredSetting(
   } else if (field === CONTEXT_LIMITS_FIELD) {
     const limits = contextLimitsOf({ [field]: value })
     next.contextLimits = limits
+  } else if (field === TITLE_PREFIX_ENABLED_FIELD) {
+    if (typeof value !== 'boolean') throw new Error(`invalid value for ${field}`)
+    next.titlePrefixEnabled = value
+  } else if (field === TITLE_PREFIX_FIELD) {
+    if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
+    next.titlePrefix = value
   } else {
     if (typeof value !== 'string') throw new Error(`invalid value for ${field}`)
     next.profileDir = value

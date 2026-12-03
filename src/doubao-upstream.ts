@@ -217,7 +217,7 @@ function browserFingerprint(): DoubaoBrowserFingerprint | null {
  * NOT A CREDENTIAL. Every field here is public install identity — it rides in
  * the query string of the app's own requests.
  */
-function clientParam(name: keyof typeof CLIENT_PARAMS): string {
+export function clientParam(name: keyof typeof CLIENT_PARAMS): string {
   const client = readClientIdentity()
   if (client !== undefined) {
     switch (name) {
