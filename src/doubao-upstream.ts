@@ -4114,6 +4114,29 @@ export async function runTaskTurn(
        * it in the DSH transcript ("我来帮你查一下…这台电脑…" twice).
        */
       const finalDelta = streamState.text.slice(emittedTextLen).trim()
+      /**
+       * A FINAL TURN WITH NO NEW TEXT IS STILL A FINAL TURN.
+       *
+       * MEASURED（2026-12-03，trace 07:26:37 起，每 2.5s 一轮无限循环）：
+       * 模型输出 44 字符开场白 + 一个 tool_call（`finish_reason:tool_calls`），
+       * 工具执行完服务端直接 `agent_finished`，SSE 流里没有新文本。旧代码
+       * `finalDelta = text.slice(emittedTextLen)` 得 ''，shim 于是发
+       * `finish_reason:stop` + 零 content delta —— DSH 判 EMPTY_RESPONSE 并重试，
+       * 重试又重复提交同一个工具结果，无限循环。
+       *
+       * 这段开场白虽然在 tool_calls 轮已经 emit 过，但那一轮是 tool_calls 结束，
+       * DSH 要的是一个 stop 结束的文本回复。所以当最终轮没有新文本、但累积文本
+       * 非空时，把累积文本作为最终答复重发一次，让这一轮正常收尾。
+       */
+      const replyText = finalDelta !== '' ? finalDelta : streamState.text.trim()
+      trace('task', 'final text accounting', {
+        streamTextLen: streamState.text.length,
+        emittedTextLen,
+        finalDeltaLen: finalDelta.length,
+        replyTextLen: replyText.length,
+        reused: replyText !== finalDelta,
+        repeat: state.resume === true,
+      })
       emittedTextLen = streamState.text.length
       /**
        * A task that finished with NO text is a real failure, not an empty reply.
@@ -4137,9 +4160,9 @@ export async function runTaskTurn(
        * `returned a completed response with no content`. A task answer is one
        * block, not a stream, so it is emitted once.
        */
-      if (finalDelta !== '') options.callbacks?.onText?.(finalDelta)
+      if (replyText !== '') options.callbacks?.onText?.(replyText)
       return {
-        text: finalDelta,
+        text: replyText,
         emittedTextLen,
         uniqueKey: uniqueKey,
         ...(conversationId !== '' ? { conversationId } : {}),
