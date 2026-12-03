@@ -931,7 +931,18 @@ export function createRequestLifecycle(
   const onSocketClose = (): void => {
     if (gone) return
     gone = true
-    trace('lifecycle', 'socket closed')
+    trace('lifecycle', 'socket closed', { writableEnded: res.writableEnded })
+    /**
+     * 只有响应还没写完就 close 才是真的中止（首轮/中途停止）。
+     *
+     * task 正常轮次结束时会先写完 tool_calls 响应（writableEnded=true），
+     * 然后 socket 按 keep-alive 回收关闭 —— 这不是取消。旧实现对所有 socket
+     * close 都调 onCancel → breakStreamMessage，把服务端任务中断，表现为
+     * 长任务卡在"继续处理任务中"、下一条 msg/ack 永远 710010702。
+     *
+     * 轮次之间（响应已正常写完）的用户停止由 orphan timer 检测，不在这里。
+     */
+    if (res.writableEnded) return
     if (onCancel !== undefined) onCancel()
   }
   res.socket?.on('close', onSocketClose)
@@ -2368,23 +2379,11 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
          */
         onCancel: () => {
           /**
-           * SOCKET CLOSE MUST NEVER BREAK THE SERVER TASK.
-           *
-           * A normal task leg ENDS its HTTP response with tool_calls
-           * (`writableEnded=true`), and the socket then closes as keep-alive
-           * teardown. That is NOT a user stop — DSH is busy executing the tool
-           * and will send the next request seconds later. Breaking here kills
-           * the live upstream task; trace 铁证：每次正常 leg 结束都触发
-           * `breaking server reply ... break result {ok:true}`，于是 next seq
-           * 不再下发，长任务卡在"继续处理任务中"，用户会话连 completion 的
-           * ack 都拿不到（710010702 空转）。
-           *
-           * 用户真正的停止由 `scheduleOrphanBreak` 检测：task park 后启动一个
-           * 定时器，只有超过 ORPHAN_BREAK_MS 仍无后续请求（说明 DSH 不再回调）
-           * 才发 breakStreamMessage。那是唯一可靠的"放弃任务"信号，socket
-           * close 不能替代它 —— 两者在正常情况下无法区分。
-           *
-           * 所以这里只记录诊断，不做任何中断。
+           * 只有"响应还没写完就断开"才会走到这里（onSocketClose 已过滤
+           * writableEnded=true 的正常轮次结束）。两种中断源：
+           *   - 首轮/中途用户停止：这个请求还没返回 tool_calls，liveReplies
+           *     里有从 SSE_ACK 学来的 reply id，用它中断服务端。
+           *   - 轮次之间的用户停止：park 后的 orphan timer 负责。
            */
           trace('shim', 'CANCEL-PROBE', {
             hasPending: pendingTasks.get(sessionKey) !== undefined,
@@ -2392,8 +2391,19 @@ export function createDoubaoShim(options: DoubaoShimOptions = {}): DoubaoShim {
             writableEnded: res.writableEnded,
             destroyed: res.destroyed,
             socketDestroyed: res.socket?.destroyed === true,
-            note: 'socket close ignored; orphan timer owns the break',
           })
+          const key = sessionKey ?? ''
+          const suspended = pendingTasks.get(sessionKey) ?? liveReplies.get(key)
+          if (suspended === undefined) return
+          if (suspended.replyMessageId === '' || suspended.conversationId === '') return
+          trace('shim', 'cancel in-flight — breaking server reply', {
+            conv: suspended.conversationId.slice(0, 10),
+            reply: suspended.replyMessageId.slice(0, 12),
+          })
+          void breakStreamMessage(credentials, {
+            conversationId: suspended.conversationId,
+            replyMessageId: suspended.replyMessageId,
+          }).then((ok) => { trace('shim', 'in-flight break result', { ok }) })
         },
       })
 
