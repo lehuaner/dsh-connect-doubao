@@ -1,5 +1,5 @@
 // 端到端：开新会话 → 工作请求 → 标题请求 → 豆包侧不新增会话
-import { createDoubaoShim } from 'file:///D:/Code/Project/未知/dsh-plugins/doubao-fix/lib/index.js';
+import { createDoubaoShim } from 'file:///D:/Code/Project/未知/dsh-plugins/dsh-connect-doubao/lib/index.js';
 
 const doubaoCalls = [];
 const origFetch = globalThis.fetch;

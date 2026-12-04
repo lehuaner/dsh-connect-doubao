@@ -13,7 +13,7 @@ import { createDoubaoShim } from '../lib/index.js'
 import { randomUUID } from 'node:crypto'
 
 const PROMPT = [
-  '这是一个必须使用工具的验证任务。工作目录是 D:\\Code\\Project\\未知\\dsh-plugins\\doubao-fix。',
+  '这是一个必须使用工具的验证任务。工作目录是 D:\\Code\\Project\\未知\\dsh-plugins\\dsh-connect-doubao。',
   '请依次完成 3 步，每步都必须实际调用 pwsh 工具，不允许凭记忆或猜测回答：',
   '1) 运行 `Get-Content task-marker.txt`，读出文件里的标记',
   '2) 运行 `Get-Content package.json | Select-String version`，读出版本号',
@@ -120,7 +120,7 @@ async function main() {
         try {
           const { execFileSync } = await import('node:child_process')
           output = execFileSync('pwsh', ['-NoProfile', '-Command', args.command], {
-            encoding: 'utf8', timeout: 30_000, cwd: 'D:\\Code\\Project\\未知\\dsh-plugins\\doubao-fix',
+            encoding: 'utf8', timeout: 30_000, cwd: 'D:\\Code\\Project\\未知\\dsh-plugins\\dsh-connect-doubao',
           }).slice(0, 2000)
         } catch (e) {
           output = `ERR: ${String(e.message).slice(0, 200)}`

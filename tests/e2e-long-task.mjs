@@ -10,8 +10,8 @@ import { writeFileSync, appendFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 
 const STAMP = new Date().toISOString().replace(/[:.]/g, '-')
-const LOG = `D:/Code/Project/未知/dsh-plugins/doubao-fix/doubao-long-task-${STAMP}.log`
-const CWD = 'D:\\Code\\Project\\未知\\dsh-plugins\\doubao-fix'
+const LOG = `D:/Code/Project/未知/dsh-plugins/dsh-connect-doubao/doubao-long-task-${STAMP}.log`
+const CWD = 'D:\\Code\\Project\\未知\\dsh-plugins\\dsh-connect-doubao'
 
 const MARKER = 'LONG-' + Date.now().toString(36).toUpperCase()
 writeFileSync(`${CWD}\\long-marker.txt`, MARKER, 'utf8')
